@@ -11,6 +11,17 @@ export type Manifest = Map<string, string>
 /** CHECKSUMS 自身は一覧に載らない。 */
 export const CHECKSUMS_FILE = 'CHECKSUMS'
 
+/**
+ * パッケージに入っているのに、CHECKSUMS には載らないファイル（CHECKSUMS 自身を除く）。
+ *
+ * PLUGIN_VERSIONS は MT 9 から入った、同梱プラグインのバージョンの一覧。プラグインの一覧の画面が
+ * これと実際のバージョンを比べるので、古いまま残すと、同梱プラグインが「変更あり」と表示される。
+ *
+ * 更新の対象にするため、一覧には内容から計算した MD5 で加える（パッケージは `loadPackage`、
+ * 接続先は `prepareUpdate`）。
+ */
+export const UNLISTED_FILES: readonly string[] = ['PLUGIN_VERSIONS']
+
 export class ChecksumsFormatError extends Error {
   constructor(
     message: string,

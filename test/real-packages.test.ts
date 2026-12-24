@@ -20,10 +20,15 @@ import { MemoryRemoteFs } from './support/memory-remote-fs.js'
  *   MT_PACKAGES_DIR=~/Downloads npm test -- real-packages
  *
  * 必要なファイル: MT-8.0.0.tar.gz, MT-8.8.7.tar.gz, MT-8.8.8.tar.gz
+ * MT-9.2.1.zip と MT-9.3.1.tar.gz もあれば、MT 9 での確認も実行する。
  */
 const packagesDir = process.env.MT_PACKAGES_DIR
 const required = ['MT-8.0.0.tar.gz', 'MT-8.8.7.tar.gz', 'MT-8.8.8.tar.gz']
-const available = packagesDir !== undefined && required.every((name) => existsSync(join(packagesDir, name)))
+const requiredForMt9 = ['MT-9.2.1.zip', 'MT-9.3.1.tar.gz']
+const has = (names: string[]): boolean =>
+  packagesDir !== undefined && names.every((name) => existsSync(join(packagesDir, name)))
+const available = has(required)
+const mt9Available = available && has(requiredForMt9)
 
 describe.skipIf(!available)('実物の MT パッケージ', () => {
   let dir: string
@@ -201,6 +206,45 @@ describe.skipIf(!available)('実物の MT パッケージ', () => {
     // 更新前に無かった CHECKSUMS も消え、ファイル・パーミッション・ディレクトリのすべてが元どおり。
     expect(fs.snapshot()).toEqual(before)
   }, 120_000)
+
+  it.skipIf(!mt9Available)(
+    '9.2.1 を設置した接続先を 9.3.1 に更新すると PLUGIN_VERSIONS も置き換わり、復元で 9.2.1 に戻る',
+    async () => {
+      const installed = await loadPackage(join(packagesDir as string, 'MT-9.2.1.zip'), join(dir, '9.2.1'))
+      const target = await loadPackage(join(packagesDir as string, 'MT-9.3.1.tar.gz'), join(dir, '9.3.1'))
+      // CHECKSUMS の 6,193 ファイルと、CHECKSUMS に載らない PLUGIN_VERSIONS。
+      expect(target.manifest.size).toBe(6194)
+      expect(target.manifest.has('PLUGIN_VERSIONS')).toBe(true)
+
+      const fs = new MemoryRemoteFs()
+      await installPackage(fs, installed)
+      const before = fs.snapshot()
+
+      const prepared = await prepareUpdate({ fs, mtDir: layout.mtDir, newPackage: target })
+      expect(prepared.plan.replace).toContain('PLUGIN_VERSIONS')
+      expect(prepared.plan.replace).toHaveLength(675)
+      expect(prepared.plan.add).toHaveLength(59)
+      expect(prepared.plan.remove).toHaveLength(21)
+      const result = await applyUpdate({
+        fs,
+        prepared,
+        newPackage: target,
+        runDir: join(dir, 'run-921'),
+        concurrency: 8,
+      })
+
+      expect(result).toMatchObject({ uploaded: 734, removed: 21, mismatches: [], warnings: [] })
+      await expectSameAs(fs, target)
+      expect(await fs.readFile(`${layout.mtDir}/PLUGIN_VERSIONS`)).toEqual(
+        await readFile(join(target.root, 'PLUGIN_VERSIONS')),
+      )
+
+      await restoreUpdate({ fs, runDir: join(dir, 'run-921'), concurrency: 8 })
+
+      expect(fs.snapshot()).toEqual(before)
+    },
+    240_000,
+  )
 
   it('8.8.8 から 8.8.7 に戻す更新は、ダウングレードとして警告する', async () => {
     const fs = new MemoryRemoteFs()

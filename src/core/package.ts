@@ -8,6 +8,7 @@ import {
   CHECKSUMS_FILE,
   md5OfFile,
   parseChecksums,
+  UNLISTED_FILES,
   unsafeRelativePathReason,
   type Manifest,
 } from './checksums.js'
@@ -40,7 +41,10 @@ export class PackageError extends Error {
 export interface LoadedPackage {
   /** 展開先のうち MT のルートにあたるディレクトリ（絶対パス） */
   root: string
-  /** ルートからの相対パス → MD5 */
+  /**
+   * ルートからの相対パス → MD5。CHECKSUMS の内容に、CHECKSUMS に載らないファイル
+   * （`UNLISTED_FILES`）を加えたもの。
+   */
   manifest: Manifest
   /**
    * 一覧の出どころ。`checksums` はパッケージ内の CHECKSUMS、
@@ -110,6 +114,7 @@ export async function loadPackage(
     manifest = await computeManifest(root)
     manifestSource = 'computed'
   }
+  await addUnlistedFiles(root, manifest)
 
   const mtPm = await readFile(resolve(root, 'lib/MT.pm'))
   return {
@@ -322,6 +327,15 @@ async function verifyAgainstManifest(root: string, manifest: Manifest): Promise<
       'CORRUPTED',
       `パッケージの中身が CHECKSUMS と合いません。ダウンロードし直してください: ${shown}${rest}`,
     )
+  }
+}
+
+/** CHECKSUMS に載らないファイルがパッケージに入っていれば、一覧に加える。 */
+async function addUnlistedFiles(root: string, manifest: Manifest): Promise<void> {
+  for (const path of UNLISTED_FILES) {
+    if (manifest.has(path)) continue
+    const file = resolve(root, path)
+    if (await isFile(file)) manifest.set(path, await md5OfFile(file))
   }
 }
 

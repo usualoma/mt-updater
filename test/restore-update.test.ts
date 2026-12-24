@@ -103,6 +103,69 @@ async function expectRestoreError(promise: Promise<unknown>, code: RestoreError[
 
 const tempFilesOn = (fs: MemoryRemoteFs): string[] => fs.filePaths().filter((path) => path.includes('.mt-updater-tmp-'))
 
+describe('CHECKSUMS に載らないファイル（PLUGIN_VERSIONS）', () => {
+  const pluginVersionsPath = `${layout.mtDir}/PLUGIN_VERSIONS`
+  const newVersions = { path: 'PLUGIN_VERSIONS', data: 'Comments\t9.009009\n' }
+
+  async function setup(): Promise<{
+    fs: MemoryRemoteFs
+    newPackage: LoadedPackage
+    runDir: string
+    update: () => ReturnType<typeof applyUpdate>
+  }> {
+    const fs = new MemoryRemoteFs()
+    install(fs, layout, oldFiles())
+    fs.put(pluginVersionsPath, 'Comments\t9.009008\n', 0o600)
+    const newPackage = await makePackage(join(dir, 'new'), newFiles(), { unlisted: [newVersions] })
+    const runDir = join(dir, 'run')
+    const update = async (): ReturnType<typeof applyUpdate> => {
+      const prepared = await prepareUpdate({ fs, mtDir: layout.mtDir, newPackage, staticDir: layout.staticDir })
+      return applyUpdate({ fs, prepared, newPackage, runDir, retryDelayMs: 0, attempts: 1 })
+    }
+    return { fs, newPackage, runDir, update }
+  }
+
+  it('更新で置き換え、復元で元に戻す', async () => {
+    const { fs, runDir, update } = await setup()
+    const before = fs.snapshot()
+
+    const result = await update()
+
+    expect(result).toMatchObject({ mismatches: [], warnings: [] })
+    expect(fs.content(pluginVersionsPath)).toBe(newVersions.data)
+    expect(fs.modeOf(pluginVersionsPath)).toBe(0o600)
+    // 接続先に置く CHECKSUMS は、パッケージのものそのまま（PLUGIN_VERSIONS は載らない）。
+    expect(fs.content(`${layout.mtDir}/CHECKSUMS`)).toBe(checksumsOf(newFiles()))
+
+    const restored = await restoreUpdate({ fs, runDir, retryDelayMs: 0 })
+
+    expect(restored).toMatchObject({ skipped: [], warnings: [] })
+    expect(fs.snapshot()).toEqual(before)
+  })
+
+  it('置き換えた後で止まった更新をやり直しても、復元で元に戻る', async () => {
+    const { fs, runDir, update } = await setup()
+    const before = fs.snapshot()
+
+    // lib/MT.pm（lib 直下に置く唯一のファイル）は最後にアップロードするので、
+    // そこで止めると、PLUGIN_VERSIONS は置き換えが済んでいる。
+    fs.failWith = (operation) =>
+      operation.op === 'upload' && /^\/www\/mt\/lib\/[^/]+$/.test(operation.path)
+        ? new RemoteFsError('EUNKNOWN', '失敗（テスト）')
+        : undefined
+    await expect(update()).rejects.toThrow()
+    expect(fs.content(pluginVersionsPath)).toBe(newVersions.data)
+
+    fs.failWith = undefined
+    const result = await update()
+    expect(result).toMatchObject({ mismatches: [], warnings: [] })
+
+    await restoreUpdate({ fs, runDir, retryDelayMs: 0 })
+
+    expect(fs.snapshot()).toEqual(before)
+  })
+})
+
 describe('restoreUpdate', () => {
   it('更新してから復元すると、接続先が更新前と同じ状態に戻る', async () => {
     const { fs, update, restore } = await scenario()

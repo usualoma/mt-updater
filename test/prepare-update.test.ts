@@ -287,3 +287,78 @@ describe('prepareUpdate: 警告', () => {
     expect((await prepareUpdate({ fs, mtDir: '/www/mt', newPackage })).warnings).toEqual([])
   })
 })
+
+describe('prepareUpdate: CHECKSUMS に載らないファイル（PLUGIN_VERSIONS）', () => {
+  const oldVersions = { path: 'PLUGIN_VERSIONS', data: 'Comments\t9.009008\n' }
+  const newVersions = { path: 'PLUGIN_VERSIONS', data: 'Comments\t9.009009\n' }
+
+  it('接続先のものと内容が違えば、置き換える', async () => {
+    const fs = new MemoryRemoteFs()
+    install(fs, layout, oldFiles())
+    fs.put('/www/mt/PLUGIN_VERSIONS', oldVersions.data)
+    const newPackage = await makePackage(join(dir, 'new'), newFiles(), { unlisted: [newVersions] })
+
+    const prepared = await prepareUpdate({ fs, mtDir: '/www/mt', newPackage })
+
+    expect(prepared.plan.replace).toContain('PLUGIN_VERSIONS')
+    // 照合で「内容が違っていた」とならないよう、接続先の今の内容を一覧に入れる。
+    expect(prepared.oldManifest).toEqual(manifestOf([...oldFiles(), oldVersions]))
+  })
+
+  it('接続先のものと同じ内容なら、何もしない', async () => {
+    const fs = new MemoryRemoteFs()
+    install(fs, layout, oldFiles())
+    fs.put('/www/mt/PLUGIN_VERSIONS', newVersions.data)
+    const newPackage = await makePackage(join(dir, 'new'), newFiles(), { unlisted: [newVersions] })
+
+    const { plan } = await prepareUpdate({ fs, mtDir: '/www/mt', newPackage })
+
+    expect([...plan.replace, ...plan.add, ...plan.remove]).not.toContain('PLUGIN_VERSIONS')
+    expect(plan.unchangedCount).toBe(5)
+  })
+
+  it('CHECKSUMS が新しいパッケージと同じでも、PLUGIN_VERSIONS が古ければ置き換える', async () => {
+    const fs = new MemoryRemoteFs()
+    install(fs, layout, newFiles())
+    fs.put('/www/mt/PLUGIN_VERSIONS', oldVersions.data)
+    const newPackage = await makePackage(join(dir, 'new'), newFiles(), { unlisted: [newVersions] })
+
+    const { plan } = await prepareUpdate({ fs, mtDir: '/www/mt', newPackage })
+
+    expect(plan).toMatchObject({ replace: ['PLUGIN_VERSIONS'], add: [], remove: [] })
+  })
+
+  it('接続先に無ければ、追加する', async () => {
+    const fs = new MemoryRemoteFs()
+    install(fs, layout, oldFiles())
+    const newPackage = await makePackage(join(dir, 'new'), newFiles(), { unlisted: [newVersions] })
+
+    const { plan } = await prepareUpdate({ fs, mtDir: '/www/mt', newPackage })
+
+    expect(plan.add).toContain('PLUGIN_VERSIONS')
+  })
+
+  it('新しいパッケージに無ければ、接続先のものを削除する', async () => {
+    const fs = new MemoryRemoteFs()
+    install(fs, layout, oldFiles())
+    fs.put('/www/mt/PLUGIN_VERSIONS', oldVersions.data)
+    const newPackage = await makePackage(join(dir, 'new'), newFiles())
+
+    const { plan } = await prepareUpdate({ fs, mtDir: '/www/mt', newPackage })
+
+    expect(plan.remove).toContain('PLUGIN_VERSIONS')
+  })
+
+  it('接続先に CHECKSUMS が無いときは、旧パッケージのものと比べる', async () => {
+    const fs = new MemoryRemoteFs()
+    install(fs, layout, oldFiles(), { checksums: false })
+    fs.put('/www/mt/PLUGIN_VERSIONS', oldVersions.data)
+    const newPackage = await makePackage(join(dir, 'new'), newFiles(), { unlisted: [newVersions] })
+    const oldPackage = await makePackage(join(dir, 'old'), [...oldFiles(), oldVersions], { checksums: false })
+
+    const prepared = await prepareUpdate({ fs, mtDir: '/www/mt', newPackage, oldPackage })
+
+    expect(prepared.oldManifestSource).toBe('package')
+    expect(prepared.plan.replace).toContain('PLUGIN_VERSIONS')
+  })
+})

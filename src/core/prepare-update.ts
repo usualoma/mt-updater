@@ -1,4 +1,11 @@
-import { CHECKSUMS_FILE, ChecksumsFormatError, md5OfBuffer, parseChecksums, type Manifest } from './checksums.js'
+import {
+  CHECKSUMS_FILE,
+  ChecksumsFormatError,
+  md5OfBuffer,
+  parseChecksums,
+  UNLISTED_FILES,
+  type Manifest,
+} from './checksums.js'
 import { planUpdate, type UpdatePlan } from './diff.js'
 import { compareMtVersions, parseMtVersion } from './mt-version.js'
 import type { LoadedPackage } from './package.js'
@@ -105,6 +112,7 @@ export async function prepareUpdate(options: PrepareUpdateOptions): Promise<Prep
     // 新しい CHECKSUMS を置くのは更新の最後なので、途中で止まっていれば古いままになっている。
     oldManifest = parseRemoteChecksums(remoteChecksums)
     oldManifestSource = 'server'
+    await addUnlistedRemoteFiles(fs, mtDir, oldManifest)
   } else if (!mtPm) {
     throw new PrepareError('NOT_MT_DIRECTORY', `${mtDir} に Movable Type が見つかりません（lib/MT.pm がありません）。`)
   } else if (oldPackage) {
@@ -169,6 +177,21 @@ function parseRemoteChecksums(content: Buffer): Manifest {
       {},
       { cause: error },
     )
+  }
+}
+
+/**
+ * CHECKSUMS に載らないファイル（PLUGIN_VERSIONS）が接続先にあれば、その内容で一覧に加える。
+ *
+ * 古い内容の記録がどこにも無いので、これだけは接続先の今の内容を見る。途中で止まった更新を
+ * やり直すときに置き換えが済んでいれば「変更なし」になるが、実行記録には最初の計画と
+ * バックアップが残っているので、復元では元に戻る。
+ */
+async function addUnlistedRemoteFiles(fs: RemoteFs, mtDir: string, manifest: Manifest): Promise<void> {
+  for (const path of UNLISTED_FILES) {
+    if (manifest.has(path)) continue
+    const content = await readIfExists(fs, joinRemotePath(mtDir, path))
+    if (content) manifest.set(path, md5OfBuffer(content))
   }
 }
 

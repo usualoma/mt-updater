@@ -125,18 +125,25 @@ export async function makeTarGz(archivePath: string, treeDir: string, entries: s
 /**
  * 展開済みのパッケージを `rootDir` に作る（アーカイブを経由しない）。
  * `checksums: false` で、CHECKSUMS の無い古いパッケージになる。
+ * `unlisted` は、パッケージには入れるが CHECKSUMS には載せないファイル（PLUGIN_VERSIONS）。
  */
 export async function makePackage(
   rootDir: string,
   files: FixtureFile[],
-  options: { checksums?: boolean } = {},
+  options: { checksums?: boolean; unlisted?: FixtureFile[] } = {},
 ): Promise<LoadedPackage> {
   const withChecksums = options.checksums ?? true
-  await writeTree(rootDir, withChecksums ? [...files, { path: 'CHECKSUMS', data: checksumsOf(files) }] : files)
+  const unlisted = options.unlisted ?? []
+  await writeTree(rootDir, [
+    ...files,
+    ...unlisted,
+    ...(withChecksums ? [{ path: 'CHECKSUMS', data: checksumsOf(files) }] : []),
+  ])
   const mtPm = files.find((file) => file.path === 'lib/MT.pm')
   return {
     root: rootDir,
-    manifest: manifestOf(files),
+    // loadPackage と同じく、CHECKSUMS に載らないファイルも一覧には入れる。
+    manifest: manifestOf([...files, ...unlisted]),
     manifestSource: withChecksums ? 'checksums' : 'computed',
     version: mtPm ? parseMtVersion(mtPm.data) : undefined,
     executables: new Set(

@@ -54,6 +54,22 @@ describe('loadPackage: zip', () => {
     expect(await readFile(localPathOf(pkg, 'mt-static/mt.js'), 'utf8')).toBe('/* 9.9.9 */\n')
   })
 
+  it('CHECKSUMS に載らない PLUGIN_VERSIONS も、一覧に加える', async () => {
+    const files = mtFiles()
+    const pluginVersions = { path: 'PLUGIN_VERSIONS', data: 'Comments\t9.009009\n' }
+    const archive = join(dir, 'MT-9.9.9.zip')
+    await makeZip(
+      archive,
+      underDirectory('MT-9.9.9', [...files, pluginVersions, { path: 'CHECKSUMS', data: checksumsOf(files) }]),
+    )
+
+    const pkg = await loadPackage(archive, join(dir, 'work'))
+
+    expect(pkg.manifestSource).toBe('checksums')
+    expect(pkg.manifest).toEqual(manifestOf([...files, pluginVersions]))
+    expect(pkg.executables.has('PLUGIN_VERSIONS')).toBe(false)
+  })
+
   it('先頭ディレクトリが無いパッケージも読める', async () => {
     const files = mtFiles()
     const archive = join(dir, 'flat.zip')
