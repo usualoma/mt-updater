@@ -86,7 +86,7 @@ function fieldsOf(server: TestServer): Record<string, string> {
 
 describe.skipIf(!TEST_SERVERS_ENABLED)('画面からの操作：実サーバー', () => {
   for (const server of [sftpServer, vsftpdServer, proftpdServer]) {
-    it(`${server.name}：指紋を承認して接続し、更新して、元に戻す`, async () => {
+    it(`${server.name}：フィンガープリントを承認して接続し、更新して、元に戻す`, async () => {
       direct = await connectTo(server)
       root = joinRemotePath(server.home, 'work', `t-${randomBytes(6).toString('hex')}`)
       const layout = { mtDir: `${root}/cgi-bin/mt`, staticDir: `${root}/htdocs/mt-static` }
@@ -102,7 +102,7 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('画面からの操作：実サーバー'
       const { session, client } = open()
       await client.open(TOKEN)
 
-      // 初めての接続では、サーバーが示した指紋を見せて止まる。
+      // 初めての接続では、サーバーが示したフィンガープリントを見せて止まる。
       const trust = await client.post('/connect', fieldsOf(server))
       const isSftp = server.config.protocol === 'sftp'
       expect(trust).toContain(isSftp ? m.trust.hostKeyHeading : m.trust.certificateHeading)
@@ -150,7 +150,7 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('画面からの操作：実サーバー'
       expect(await client.page()).toContain(m.job.restoreCompleted)
       expect(await snapshotOf(direct, root)).toEqual(before)
 
-      // 起動し直した後は、指紋の確認なしで、同じ場所まで進む。
+      // 起動し直した後は、フィンガープリントの確認なしで、同じ場所まで進む。
       await session.dispose()
       const second = open()
       await second.client.open(TOKEN)

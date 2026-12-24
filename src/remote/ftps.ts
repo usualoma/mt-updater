@@ -36,7 +36,7 @@ export async function connectFtps(config: FtpsConfig): Promise<FtpsRemoteFs> {
   return new FtpsRemoteFs(config, session, pinned, home)
 }
 
-/** 証明書の指紋の表記ゆれ（大文字小文字、区切りの有無）を吸収する。 */
+/** 証明書のフィンガープリントの表記ゆれ（大文字小文字、区切りの有無）を吸収する。 */
 function normalizeFingerprint(fingerprint: string): string {
   return fingerprint.replace(/[^0-9a-fA-F]/g, '').toUpperCase()
 }
@@ -46,7 +46,7 @@ async function openSession(
   trustedCertificate: string | undefined,
 ): Promise<{ session: Session; pinned: string | undefined }> {
   const client = new ftp.Client(config.timeoutMs ?? 30_000)
-  // 証明書が検証を通らなくても、指紋を利用者に見せられるよう、TLS の確立までは進める。
+  // 証明書が検証を通らなくても、フィンガープリントを利用者に見せられるよう、TLS の確立までは進める。
   // 検証の結果は下の verifyPeer で確かめ、通らなければログインの前に切る。
   const tlsOptions: ConnectionOptions = { host: config.host, rejectUnauthorized: false }
   if (config.ca !== undefined) tlsOptions.ca = config.ca
@@ -90,7 +90,7 @@ async function openSession(
 
 /**
  * 制御接続の証明書を確かめる。通常の検証を通っていれば undefined、
- * 利用者が承認した証明書と一致していれば、その指紋を返す。どちらでもなければ投げる。
+ * 利用者が承認した証明書と一致していれば、そのフィンガープリントを返す。どちらでもなければ投げる。
  */
 function verifyPeer(socket: unknown, trustedCertificate: string | undefined): string | undefined {
   if (!(socket instanceof TLSSocket)) {
@@ -220,7 +220,7 @@ function toStat(info: FileInfo): RemoteStat {
  * 切れた接続は捨て、必要になったときに開き直す。
  */
 export class FtpsRemoteFs implements RemoteFs {
-  /** 利用者の承認で接続したときの、証明書の指紋。通常の検証を通ったなら undefined。 */
+  /** 利用者の承認で接続したときの、証明書のフィンガープリント。通常の検証を通ったなら undefined。 */
   readonly pinnedCertificate: string | undefined
 
   private readonly idle: Session[] = []

@@ -23,9 +23,9 @@ export type ConnectErrorCode =
   | 'FAILED'
 
 export interface ConnectErrorDetails {
-  /** サーバーが示したホスト鍵・証明書の指紋 */
+  /** サーバーが示したホスト鍵・証明書のフィンガープリント */
   fingerprint?: string | undefined
-  /** 承認済みだった指紋 */
+  /** 承認済みだったフィンガープリント */
   expected?: string | undefined
   /** ホスト鍵の種類（`ssh-ed25519` など） */
   keyType?: string | undefined

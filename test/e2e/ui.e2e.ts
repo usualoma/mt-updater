@@ -348,7 +348,7 @@ it('接続から、更新、復元、終了までを画面で操作できる', a
   await page.getByLabel(m.connect.sftp, { exact: true }).check()
   await page.getByRole('radio', { name: m.connect.authPassword }).check()
 
-  // 間違ったパスワードでは、指紋の承認の後で断られ、接続の画面に戻る。
+  // 間違ったパスワードでは、フィンガープリントの承認の後で断られ、接続の画面に戻る。
   await page.locator('#password').fill('wrong')
   await page.getByRole('button', { name: m.connect.submit }).click()
   await page.getByRole('heading', { name: m.trust.hostKeyHeading }).waitFor()

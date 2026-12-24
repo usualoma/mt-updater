@@ -54,7 +54,7 @@ export interface PendingTrust {
   fingerprint: string
   keyType: string | undefined
   reason: string | undefined
-  /** 前回承認した指紋と違うときの、前回の指紋 */
+  /** 前回承認したフィンガープリントと違うときの、前回のフィンガープリント */
   expected: string | undefined
 }
 
@@ -65,7 +65,7 @@ export interface PendingTrust {
 export interface ShownTrust {
   /** 接続先（`profileIdOf` の形） */
   destination: string
-  /** サーバーが示した指紋 */
+  /** サーバーが示したフィンガープリント */
   fingerprint: string
 }
 
@@ -293,7 +293,7 @@ export class Session {
     await this.open({ config, profile, concurrency }, attempt)
   }
 
-  /** 承認待ちの指紋を保存して、接続する。`shown` は、利用者が見て確かめた内容。 */
+  /** 承認待ちのフィンガープリントを保存して、接続する。`shown` は、利用者が見て確かめた内容。 */
   async approveTrust(shown: ShownTrust): Promise<void> {
     const pending = this.pendingTrust
     const connect = this.pendingConnect
@@ -306,7 +306,7 @@ export class Session {
     })
   }
 
-  /** 前回承認した指紋を消して、確認からやり直す。`shown` は、利用者が見て確かめた内容。 */
+  /** 前回承認したフィンガープリントを消して、確認からやり直す。`shown` は、利用者が見て確かめた内容。 */
   async forgetTrust(confirmed: boolean, shown: ShownTrust): Promise<void> {
     const pending = this.pendingTrust
     const connect = this.pendingConnect
@@ -447,7 +447,7 @@ export class Session {
   }
 
   /**
-   * 保存してある指紋を使って接続する。相手を確かめられなければ、承認待ちにする。
+   * 保存してあるフィンガープリントを使って接続する。相手を確かめられなければ、承認待ちにする。
    * `attempt` が最新でなくなっていたら、結果を状態に反映せずに終える。
    */
   private async open(connect: PendingConnect, attempt: number): Promise<void> {
@@ -473,7 +473,7 @@ export class Session {
     try {
       fs = await this.connectWith(config)
     } catch (error) {
-      // 古い試行に示された指紋で、承認待ちの指紋や画面を書き換えない。
+      // 古い試行に示されたフィンガープリントで、承認待ちのフィンガープリントや画面を書き換えない。
       if (attempt !== this.attempt) return
       const untrusted = isConnectError(error, 'HOST_KEY_UNKNOWN') || isConnectError(error, 'CERTIFICATE_UNTRUSTED')
       const changed = isConnectError(error, 'HOST_KEY_CHANGED') || isConnectError(error, 'CERTIFICATE_CHANGED')

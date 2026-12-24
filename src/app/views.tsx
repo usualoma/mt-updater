@@ -285,7 +285,7 @@ function isCustomPort(draft: Partial<Profile> | undefined): boolean {
   return draft.port !== standard
 }
 
-/** 画面に出した接続先と指紋。フォームと一緒に送り返し、承認待ちが入れ替わっていないかを確かめてもらう。 */
+/** 画面に出した接続先とフィンガープリント。フォームと一緒に送り返し、承認待ちが入れ替わっていないかを確かめてもらう。 */
 const ShownTrustFields: FC<{ pending: PendingTrust }> = ({ pending }) => {
   const shown = shownTrustOf(pending)
   return (

@@ -35,7 +35,7 @@ interface Session {
   closed: boolean
 }
 
-/** ホスト鍵の指紋。`ssh-keygen -l` が表示するものと同じ形にする。 */
+/** ホスト鍵のフィンガープリント。`ssh-keygen -l` が表示するものと同じ形にする。 */
 export function hostKeyFingerprint(key: Buffer): string {
   return `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`
 }
@@ -209,7 +209,7 @@ function toStat(attributes: { mode: number; size: number }): RemoteStat {
  * 接続が切れたら、次の操作のときに同じホスト鍵のサーバーへつなぎ直す。
  */
 export class SftpRemoteFs implements RemoteFs {
-  /** 接続したサーバーのホスト鍵の指紋。つなぎ直すときも、これと同じでなければ接続しない。 */
+  /** 接続したサーバーのホスト鍵のフィンガープリント。つなぎ直すときも、これと同じでなければ接続しない。 */
   readonly hostKey: string
 
   private session: Session | undefined
