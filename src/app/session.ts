@@ -20,7 +20,7 @@ import {
   type Protocol,
 } from '../remote/index.js'
 import { m } from './messages.js'
-import { sameDestination, type Destination, type Profile, type Store, type StoredRun } from './store.js'
+import { profileIdOf, sameDestination, type Destination, type Profile, type Store, type StoredRun } from './store.js'
 
 /** 接続の入力。画面のフォームの内容。 */
 export interface ConnectInput {
@@ -56,6 +56,21 @@ export interface PendingTrust {
   reason: string | undefined
   /** 前回承認した指紋と違うときの、前回の指紋 */
   expected: string | undefined
+}
+
+/**
+ * 承認画面に出した内容。承認のフォームと一緒に送り返してもらい、いまの承認待ちと同じかを確かめる。
+ * 別のタブで接続し直した後の、古い画面からの承認を断るため。
+ */
+export interface ShownTrust {
+  /** 接続先（`profileIdOf` の形） */
+  destination: string
+  /** サーバーが示した指紋 */
+  fingerprint: string
+}
+
+export function shownTrustOf(pending: PendingTrust): ShownTrust {
+  return { destination: profileIdOf(pending.destination), fingerprint: pending.fingerprint }
 }
 
 export interface Browse {
@@ -278,11 +293,12 @@ export class Session {
     await this.open({ config, profile, concurrency }, attempt)
   }
 
-  /** 承認待ちの指紋を保存して、接続する。 */
-  async approveTrust(): Promise<void> {
+  /** 承認待ちの指紋を保存して、接続する。`shown` は、利用者が見て確かめた内容。 */
+  async approveTrust(shown: ShownTrust): Promise<void> {
     const pending = this.pendingTrust
     const connect = this.pendingConnect
     if (!pending || !connect || pending.expected !== undefined) throw new SessionError(m.app.notFound)
+    assertShown(pending, shown)
     const peer = { fingerprint: pending.fingerprint, approvedAt: new Date().toISOString() }
     await this.asLatestAttempt(async (attempt) => {
       await this.store.trust(pending.destination, pending.keyType ? { ...peer, keyType: pending.keyType } : peer)
@@ -290,11 +306,12 @@ export class Session {
     })
   }
 
-  /** 前回承認した指紋を消して、確認からやり直す。 */
-  async forgetTrust(confirmed: boolean): Promise<void> {
+  /** 前回承認した指紋を消して、確認からやり直す。`shown` は、利用者が見て確かめた内容。 */
+  async forgetTrust(confirmed: boolean, shown: ShownTrust): Promise<void> {
     const pending = this.pendingTrust
     const connect = this.pendingConnect
     if (!pending || !connect || pending.expected === undefined) throw new SessionError(m.app.notFound)
+    assertShown(pending, shown)
     if (!confirmed) throw new SessionError(m.trust.forgetRequired)
     await this.asLatestAttempt(async (attempt) => {
       await this.store.forget(pending.destination)
@@ -991,6 +1008,14 @@ export class Session {
 
   private assertIdle(): void {
     if (this.job?.status === 'running') throw new SessionError(m.job.alreadyRunning)
+  }
+}
+
+/** 利用者が見た承認待ちが、いまの承認待ちと同じことを確かめる。 */
+function assertShown(pending: PendingTrust, shown: ShownTrust): void {
+  const current = shownTrustOf(pending)
+  if (shown.destination !== current.destination || shown.fingerprint !== current.fingerprint) {
+    throw new SessionError(m.trust.changedSinceShown)
   }
 }
 

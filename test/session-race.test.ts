@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Session, warningIdOf, type ConnectInput } from '../src/app/session.js'
+import { Session, shownTrustOf, warningIdOf, type ConnectInput, type PendingTrust, type ShownTrust } from '../src/app/session.js'
 import { peerKeyOf, Store } from '../src/app/store.js'
 import type { RemoteFs } from '../src/core/remote-fs.js'
 import type { RemoteLayout } from '../src/core/remote-path.js'
@@ -60,6 +60,9 @@ const inputFor = (host: string): ConnectInput => ({
   authType: 'password',
   password: PASSWORD,
 })
+
+/** いま承認画面に出ている内容（承認のフォームが送り返すもの）。 */
+const shown = (): ShownTrust => shownTrustOf(session.pendingTrust as PendingTrust)
 
 const unknownKey = (fingerprint: string): ConnectError =>
   new ConnectError('HOST_KEY_UNKNOWN', '未承認', { fingerprint, keyType: 'ssh-ed25519' })
@@ -159,7 +162,7 @@ describe('接続の試行が重なったときの、承認待ちの指紋', () =
     expect(session.step).toBe('trust')
     expect(session.pendingTrust?.fingerprint).toBe(REAL)
 
-    const approving = session.approveTrust()
+    const approving = session.approveTrust(shown())
     const approved = await attempt(3)
     expect((approved.config as SftpConfig).trustedHostKey).toBe(REAL)
     const fs = server()
@@ -206,7 +209,7 @@ describe('接続の試行が重なったときの、承認待ちの指紋', () =
     ;(await attempt(1)).reject(unknownKey(REAL))
     await connecting
 
-    const approving = session.approveTrust()
+    const approving = session.approveTrust(shown())
     const approved = await attempt(2)
     session.cancelTrust()
     const fs = server()
@@ -230,7 +233,7 @@ describe('接続の試行が重なったときの、承認待ちの指紋', () =
         askedHome = true
         releaseHome = resolve
       })
-    const approving = session.approveTrust()
+    const approving = session.approveTrust(shown())
     ;(await attempt(2)).resolve(fs)
     await vi.waitFor(() => expect(askedHome).toBe(true))
     session.cancelTrust()
@@ -246,9 +249,9 @@ describe('接続の試行が重なったときの、承認待ちの指紋', () =
     ;(await attempt(1)).reject(unknownKey(REAL))
     await connecting
 
-    const once = session.approveTrust()
+    const once = session.approveTrust(shown())
     const earlier = await attempt(2)
-    const twice = session.approveTrust()
+    const twice = session.approveTrust(shown())
     const later = await attempt(3)
     const [fs1, fs2] = [server(), server()]
     later.resolve(fs2)

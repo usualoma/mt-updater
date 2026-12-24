@@ -6,6 +6,7 @@ import type { RunRecord } from '../core/run-record.js'
 import { clientScript, enterScript, styles } from './assets.js'
 import { m } from './messages.js'
 import {
+  shownTrustOf,
   warningIdOf,
   type Browse,
   type Job,
@@ -279,6 +280,17 @@ function isCustomPort(draft: Partial<Profile> | undefined): boolean {
   return draft.port !== standard
 }
 
+/** 画面に出した接続先と指紋。フォームと一緒に送り返し、承認待ちが入れ替わっていないかを確かめてもらう。 */
+const ShownTrustFields: FC<{ pending: PendingTrust }> = ({ pending }) => {
+  const shown = shownTrustOf(pending)
+  return (
+    <>
+      <input type="hidden" name="destination" value={shown.destination} />
+      <input type="hidden" name="fingerprint" value={shown.fingerprint} />
+    </>
+  )
+}
+
 export const TrustView: FC<{ pending: PendingTrust }> = ({ pending }) => {
   const text = m.trust
   const isHostKey = pending.kind === 'hostKey'
@@ -302,6 +314,7 @@ export const TrustView: FC<{ pending: PendingTrust }> = ({ pending }) => {
           </dd>
         </dl>
         <form method="post" action="/trust/forget">
+          <ShownTrustFields pending={pending} />
           <label class="check">
             <input type="checkbox" name="confirmed" value="1" />
             {text.forgetLabel}
@@ -348,6 +361,7 @@ export const TrustView: FC<{ pending: PendingTrust }> = ({ pending }) => {
       <p class="help">{isHostKey ? text.hostKeyHow : text.certificateHow}</p>
       <p class="help">{text.savedNote}</p>
       <form method="post" action="/trust/approve">
+        <ShownTrustFields pending={pending} />
         <div class="actions">
           <button class="primary" data-busy={text.approveBusy}>
             {text.approve}

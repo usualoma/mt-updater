@@ -103,10 +103,23 @@ afterEach(async () => {
   await cleanup()
 })
 
+/** 承認画面のフォームが一緒に送る項目。ブラウザーと同じように、画面に出ている内容をそのまま送り返す。 */
+function trustFieldsOf(html: string): Record<string, string> {
+  const hidden = /<input type="hidden" name="(destination|fingerprint)" value="([^"]*)"\/?>/g
+  const fields: Record<string, string> = {}
+  for (const [, name, value] of html.matchAll(hidden)) fields[name as string] = value as string
+  return fields
+}
+
+/** 接続して、出てきた承認画面から指紋を承認する。 */
+async function connectAndApprove(): Promise<string> {
+  const trust = await client.post('/connect', connectFields())
+  return client.post('/trust/approve', trustFieldsOf(trust))
+}
+
 /** 接続して、指紋を承認し、MT の場所を選ぶところまで進める。 */
 async function connectAndLocate(): Promise<string> {
-  await client.post('/connect', connectFields())
-  await client.post('/trust/approve')
+  await connectAndApprove()
   return client.post('/location/choose', { path: layout.mtDir })
 }
 
@@ -269,15 +282,77 @@ describe('接続', () => {
   })
 
   it('承認すると指紋を保存して接続し、MT の場所を選ぶ画面に進む', async () => {
-    await client.post('/connect', connectFields())
-
-    const html = await client.post('/trust/approve')
+    const html = await connectAndApprove()
 
     expect(html).toContain(m.location.heading)
     // 接続した直後のディレクトリから始まる。
     expect(html).toContain('<code id="current-path">/home/mt</code>')
     expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(FINGERPRINT)
     expect((connections.at(-1) as SftpConfig).trustedHostKey).toBe(FINGERPRINT)
+  })
+
+  it('承認のフォームは、画面に出した接続先と指紋を送り返す', async () => {
+    const html = await client.post('/connect', connectFields())
+
+    expect(trustFieldsOf(html)).toEqual({ destination: 'sftp://mt@mt.example.com:22', fingerprint: FINGERPRINT })
+  })
+
+  it('別のタブで接続し直して指紋が変わったら、古い承認画面からは承認できない', async () => {
+    const other = `SHA256:${'x'.repeat(43)}`
+    const first = await client.post('/connect', connectFields())
+    expect(first).toContain(FINGERPRINT)
+    // 別のタブから接続し直すと、別の鍵が示された。
+    hostKey = other
+    const second = await client.post('/connect', connectFields())
+    expect(second).toContain(other)
+
+    // 古いタブに出ているのは、前の指紋。
+    const html = await client.post('/trust/approve', trustFieldsOf(first))
+    expect((await store.loadConfig()).trusted).toEqual({})
+    expect(connections).toHaveLength(2)
+    expect(html).toContain(m.trust.changedSinceShown)
+    expect(html).toContain(m.trust.hostKeyHeading)
+    expect(html).toContain(other)
+
+    // 出し直した画面の指紋を確かめれば、承認できる。
+    await client.post('/trust/approve', trustFieldsOf(html))
+    expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(other)
+  })
+
+  it('別のタブで別のサーバーに接続し直したら、指紋が同じでも、古い承認画面からは承認できない', async () => {
+    const first = await client.post('/connect', connectFields())
+    const second = await client.post('/connect', connectFields({ host: 'other.example.com' }))
+    expect(second).toContain('other.example.com')
+
+    const html = await client.post('/trust/approve', trustFieldsOf(first))
+    expect((await store.loadConfig()).trusted).toEqual({})
+    expect(connections).toHaveLength(2)
+    expect(html).toContain(m.trust.changedSinceShown)
+  })
+
+  it('見た指紋を送り返さない承認は、受け付けない', async () => {
+    await client.post('/connect', connectFields())
+
+    const html = await client.post('/trust/approve')
+    expect((await store.loadConfig()).trusted).toEqual({})
+    expect(connections).toHaveLength(1)
+    expect(html).toContain(m.trust.changedSinceShown)
+  })
+
+  it('別のタブで接続し直して指紋が変わったら、古い画面からは前回の指紋を消せない', async () => {
+    await connectAndLocate()
+    await client.post('/disconnect')
+    hostKey = `SHA256:${'x'.repeat(43)}`
+    const first = await client.post('/connect', connectFields())
+    expect(first).toContain(m.trust.changedHostKeyHeading)
+    hostKey = `SHA256:${'y'.repeat(43)}`
+    const second = await client.post('/connect', connectFields())
+    expect(second).toContain(hostKey)
+
+    const html = await client.post('/trust/forget', { confirmed: '1', ...trustFieldsOf(first) })
+    expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(FINGERPRINT)
+    expect(html).toContain(m.trust.changedSinceShown)
+    expect(html).toContain(m.trust.changedHostKeyHeading)
   })
 
   it('承認しなければ、指紋を保存せず、接続もしない', async () => {
@@ -301,14 +376,14 @@ describe('接続', () => {
     expect(changed).toContain(hostKey)
 
     // そのまま承認することはできない。
-    await client.post('/trust/approve')
+    await client.post('/trust/approve', trustFieldsOf(changed))
     expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(FINGERPRINT)
-    const unchecked = await client.post('/trust/forget')
+    const unchecked = await client.post('/trust/forget', trustFieldsOf(changed))
     expect(unchecked).toContain(m.trust.forgetRequired)
     expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(FINGERPRINT)
 
     // 前回の指紋を消すと、初めてのサーバーと同じ確認からやり直す。
-    const again = await client.post('/trust/forget', { confirmed: '1' })
+    const again = await client.post('/trust/forget', { confirmed: '1', ...trustFieldsOf(changed) })
     expect(again).toContain(m.trust.hostKeyHeading)
     expect(again).toContain(hostKey)
     expect((await store.loadConfig()).trusted).toEqual({})
@@ -383,8 +458,7 @@ describe('接続', () => {
 
 describe('MT の場所', () => {
   beforeEach(async () => {
-    await client.post('/connect', connectFields())
-    await client.post('/trust/approve')
+    await connectAndApprove()
   })
 
   it('ディレクトリをたどって選べる', async () => {
