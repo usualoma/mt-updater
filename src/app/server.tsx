@@ -10,7 +10,7 @@ import type { Child } from 'hono/jsx'
 import { streamSSE } from 'hono/streaming'
 import { REFRESH_HEADER } from './assets.js'
 import { m } from './messages.js'
-import { Session, SessionError, type ConnectInput, type PackageInput, type Step } from './session.js'
+import { Session, SessionError, type ConnectInput, type PackageInput, type ShownTrust, type Step } from './session.js'
 import {
   ConfirmView,
   ConnectView,
@@ -237,8 +237,19 @@ export function createApp(options: AppOptions): Hono<Env> {
       await session.connect(input)
     }),
   )
-  app.post('/trust/approve', action(() => session.approveTrust()))
-  app.post('/trust/forget', action(async (c) => session.forgetTrust((await fieldsOf(c)).confirmed === '1')))
+  /** 承認画面のフォームが送り返す、画面に出した内容。 */
+  const shownTrustIn = (fields: Record<string, string>): ShownTrust => ({
+    destination: fields.destination ?? '',
+    fingerprint: fields.fingerprint ?? '',
+  })
+  app.post('/trust/approve', action(async (c) => session.approveTrust(shownTrustIn(await fieldsOf(c)))))
+  app.post(
+    '/trust/forget',
+    action(async (c) => {
+      const fields = await fieldsOf(c)
+      await session.forgetTrust(fields.confirmed === '1', shownTrustIn(fields))
+    }),
+  )
   app.post('/trust/cancel', action(() => session.cancelTrust()))
   app.post('/disconnect', action(() => session.disconnect()))
 
