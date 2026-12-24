@@ -136,20 +136,64 @@ export async function ensureRunDir(runDir: string): Promise<void> {
   await mkdir(join(runDir, BACKUP_DIR), { recursive: true, mode: 0o700 })
 }
 
-/** `log.jsonl` への追記。 */
+/** `log.jsonl` を開けない、または書き込めない。 */
+export class RunLogError extends Error {
+  constructor(cause: Error) {
+    super(`手元の実行ログ（${LOG_FILE}）に書き込めないので、止めました: ${cause.message}`, { cause })
+    this.name = 'RunLogError'
+  }
+}
+
+/**
+ * `log.jsonl` への追記。
+ *
+ * 開けない・書けない（ディスクがいっぱい、など）ときは `signal` で知らせるので、中断の指示と
+ * 同じ区切りで処理を止められる。実行記録もバックアップも同じ場所に置くので、ここに書けないまま
+ * 接続先を書き換え続けることはしない。
+ */
 export class RunLog {
   private readonly stream: WriteStream
+  private readonly failure = new AbortController()
 
   constructor(runDir: string) {
     this.stream = createWriteStream(join(runDir, LOG_FILE), { flags: 'a', mode: 0o600 })
+    // 受け口が無いと、ストリームのエラーは捕まえられない例外になり、更新の途中でもプロセスが終了する。
+    this.stream.on('error', (error) => this.fail(error))
+  }
+
+  /** 書けなくなったら中断される。理由（`reason`）は `RunLogError`。 */
+  get signal(): AbortSignal {
+    return this.failure.signal
   }
 
   write(entry: LogEntry): void {
-    this.stream.write(`${JSON.stringify(entry)}\n`)
+    if (this.signal.aborted) return
+    this.stream.write(`${JSON.stringify(entry)}\n`, (error) => {
+      if (error) this.fail(error)
+    })
   }
 
+  /** ここまでの書き込み（最初はファイルを開くこと）が済むのを待つ。書けていなければ `RunLogError`。 */
+  async flush(): Promise<void> {
+    if (!this.signal.aborted) {
+      await new Promise<void>((resolve) => {
+        this.stream.write('', (error) => {
+          if (error) this.fail(error)
+          resolve()
+        })
+      })
+    }
+    this.signal.throwIfAborted()
+  }
+
+  /** 閉じる。書けなかったことは `signal` で伝えているので、ここでは失敗にしない。 */
   async close(): Promise<void> {
     this.stream.end()
-    await finished(this.stream)
+    await finished(this.stream).catch(() => undefined)
+  }
+
+  private fail(error: Error): void {
+    // 壊れた後の書き込みには「既に壊れている」としか返らないので、壊れた原因のほうを伝える。
+    if (!this.signal.aborted) this.failure.abort(new RunLogError(this.stream.errored ?? error))
   }
 }
