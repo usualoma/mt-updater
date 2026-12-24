@@ -1,6 +1,6 @@
 {
   "name": "@usualoma/mt-updater",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "SFTP または FTPS で接続し、設置済みの Movable Type を新しいパッケージの内容に更新するツール",
   "license": "MIT",
   "author": "Taku Amano",
