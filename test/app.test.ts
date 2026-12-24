@@ -2,7 +2,8 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { m } from '../src/app/messages.js'
-import { createApp } from '../src/app/server.js'
+import { REFRESH_HEADER } from '../src/app/assets.js'
+import { createApp, PROBE_PATH } from '../src/app/server.js'
 import { Session } from '../src/app/session.js'
 import { Store } from '../src/app/store.js'
 import { RemoteFsError } from '../src/core/remote-fs.js'
@@ -145,11 +146,82 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
 
     const response = await visitor.open(TOKEN)
 
-    expect(response.status).toBe(303)
-    expect(response.headers.get('location')).toBe('/')
+    // 303 ではなく、自分のページから移る（転送用のファイルから開いても、Cookie が送られるように）。
+    expect(response.status).toBe(200)
+    const html = await response.text()
+    expect(html).toContain("location.replace('/')")
+    expect(html).toContain('<meta http-equiv="refresh" content="0;url=/"')
+    expect(html).not.toContain(TOKEN)
     expect(response.headers.get('set-cookie')).toMatch(/HttpOnly/i)
     expect(response.headers.get('set-cookie')).toMatch(/SameSite=Strict/i)
     expect((await visitor.request('/')).status).toBe(200)
+  })
+
+  it('同じ名前の Cookie をほかのページに置かれても、本人のブラウザーは断らない', async () => {
+    const visitor = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    await visitor.open(TOKEN)
+    const name = `mt_updater_${TEST_HOST.split(':')[1]}`
+
+    const planted = await visitor.request('/', { headers: { cookie: `${name}=planted; ${name}=${TOKEN}` } })
+    const onlyPlanted = await visitor.request('/', { headers: { cookie: `${name}=planted` } })
+
+    expect(planted.status).toBe(200)
+    expect(onlyPlanted.status).toBe(403)
+  })
+
+  it('名前で届くかを確かめるための画像は、合い言葉が無くても返す', async () => {
+    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+
+    const response = await stranger.request(PROBE_PATH)
+
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toBe('image/gif')
+    expect(response.headers.get('set-cookie')).toBeNull()
+  })
+
+  it('合い言葉を受け取ったら、キャッシュに残った以前の応答を捨てさせ、Service Worker を外してから移る', async () => {
+    const visitor = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+
+    const response = await visitor.open(TOKEN)
+
+    // 同じポートで以前に動いていたサーバーのものが、ブラウザーに残っていることがある。
+    expect(response.headers.get('clear-site-data')).toBe('"cache"')
+    const html = await response.text()
+    expect(html).toContain('getRegistrations()')
+    expect(html).toContain(`fetch('/', { cache: 'reload', headers: { '${REFRESH_HEADER}': '1' } })`)
+    // 片付けが終わる前に移ってしまわないよう、スクリプトが動かないときだけ自動で移る。
+    expect(html).toMatch(/<noscript><meta http-equiv="refresh" content="0;url=\/"\/?><\/noscript>/)
+    // ほかの画面では、キャッシュを捨てさせない（毎回やると遅くなる）。
+    expect((await visitor.request('/')).headers.get('clear-site-data')).toBeNull()
+  })
+
+  it('キャッシュを捨てさせるための読み直しでは、画面を作らず、知らせも消費しない', async () => {
+    // 入力の誤りの知らせを、まだ画面に出していない状態にする。
+    await client.request('/connect', { method: 'POST', body: new URLSearchParams(connectFields({ host: '' })) })
+
+    const refresh = await client.request('/', { headers: { [REFRESH_HEADER]: '1' } })
+    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+
+    expect(refresh.status).toBe(204)
+    expect(refresh.headers.get('cache-control')).toBe('no-store')
+    expect(await client.page()).toContain('role="alert"')
+    // 合い言葉が無ければ、ここでも断る。
+    expect((await stranger.request('/', { headers: { [REFRESH_HEADER]: '1' } })).status).toBe(403)
+  })
+
+  it('ほかのポートと区別されない名前で開かれた画面には、注意を出す', async () => {
+    const privateHost = `${'a'.repeat(32)}.localhost:${TEST_HOST.split(':')[1]}`
+    const app = createApp({ session, token: TOKEN, hosts: [TEST_HOST], privateHost })
+    const shared = appClient(app)
+    const own = appClient(app, privateHost)
+    await shared.open(TOKEN)
+    await own.open(TOKEN)
+
+    // 127.0.0.1 の Cookie は、同じブラウザーで開いたほかのポートのサーバーにも送られる。
+    expect(await shared.page()).toContain(m.app.sharedAddress(TEST_HOST.split(':')[0] as string))
+    // この起動だけの名前で開いていれば、送られない。
+    expect(await own.page()).not.toContain('class="alert warn"')
+    expect((await own.request('/')).status).toBe(200)
   })
 
   it('ほかの名前（Host）でのアクセスは断る', async () => {

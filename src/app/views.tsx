@@ -3,7 +3,7 @@ import type { UpdateWarning } from '../core/prepare-update.js'
 import { remoteDirname } from '../core/remote-path.js'
 import { restoreBlockerOf } from '../core/restore-update.js'
 import type { RunRecord } from '../core/run-record.js'
-import { clientScript, styles } from './assets.js'
+import { clientScript, enterScript, styles } from './assets.js'
 import { m } from './messages.js'
 import {
   warningIdOf,
@@ -29,11 +29,13 @@ interface PageProps {
   destination?: Destination | undefined
   /** 切断・終了のボタンを出すか（処理の実行中は出さない） */
   controls?: boolean
+  /** ほかのポートと区別されない名前（`127.0.0.1` など）で開かれているときの、その名前 */
+  sharedName?: string | undefined
   error?: string | undefined
   children?: Child
 }
 
-export const Page: FC<PageProps> = ({ nonce, stepIndex, destination, controls = true, error, children }) => (
+export const Page: FC<PageProps> = ({ nonce, stepIndex, destination, controls = true, sharedName, error, children }) => (
   <html lang="ja">
     <head>
       <meta charset="utf-8" />
@@ -58,6 +60,7 @@ export const Page: FC<PageProps> = ({ nonce, stepIndex, destination, controls = 
       </header>
       <main>
         <p class="notice">{m.app.unofficial}</p>
+        {sharedName && <div class="alert warn">{m.app.sharedAddress(sharedName)}</div>}
         {stepIndex !== undefined && (
           <ol class="steps">
             {m.steps.map((label, index) => (
@@ -101,6 +104,33 @@ export const MessagePage: FC<{ nonce: string; heading: string; detail?: string }
           {detail && <p class="lead">{detail}</p>}
         </section>
       </main>
+    </body>
+  </html>
+)
+
+/**
+ * 合い言葉を受け取った直後に出す画面。すぐに、合い言葉の無い URL（`/`）に移る。
+ * 履歴を置き換えて移るので、合い言葉の入った URL は「戻る」でも現れない。
+ *
+ * 移る前に、同じポートで以前に動いていたサーバーがブラウザーに残したものを片付ける。
+ * Service Worker の登録が残っていると、この先の要求がすべてそこを通る。`/` の応答がキャッシュに
+ * 残っていると、このサーバーに問い合わせずに、以前のページが表示される。
+ */
+export const EnterPage: FC<{ nonce: string }> = ({ nonce }) => (
+  <html lang="ja">
+    <head>
+      <meta charset="utf-8" />
+      <script nonce={nonce} dangerouslySetInnerHTML={{ __html: enterScript }} />
+      {/* スクリプトが動かないブラウザーでも移れるようにする。 */}
+      <noscript>
+        <meta http-equiv="refresh" content="0;url=/" />
+      </noscript>
+      <title>{m.app.title}</title>
+    </head>
+    <body>
+      <p>
+        <a href="/">{m.app.launchLink}</a>
+      </p>
     </body>
   </html>
 )

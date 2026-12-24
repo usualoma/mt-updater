@@ -5,14 +5,16 @@ import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { getCookie, setCookie } from 'hono/cookie'
+import { setCookie } from 'hono/cookie'
 import type { Child } from 'hono/jsx'
 import { streamSSE } from 'hono/streaming'
+import { REFRESH_HEADER } from './assets.js'
 import { m } from './messages.js'
 import { Session, SessionError, type ConnectInput, type PackageInput, type Step } from './session.js'
 import {
   ConfirmView,
   ConnectView,
+  EnterPage,
   JobProgress,
   JobView,
   LocationView,
@@ -30,8 +32,19 @@ export interface AppOptions {
    * 手元のほかのプログラムや、ブラウザーで開いているほかのサイトから操作されないようにする。
    */
   token: string
-  /** 受け付ける Host ヘッダー（`127.0.0.1:12345` など）。DNS リバインディングへの対策。 */
+  /**
+   * 受け付ける Host ヘッダー（`127.0.0.1:12345` など）。DNS リバインディングへの対策。
+   * Cookie は、開かれた名前だけに結び付く（Domain を付けない）。
+   */
   hosts: string[]
+  /**
+   * この起動だけの名前（`<乱数>.localhost:12345`）。これも受け付ける。
+   * `hosts` の名前で開かれた画面には、ほかのポートのページを開かないようにという注意を出す
+   * （Cookie がポートを区別しないことを、使う人が気付かないままにしない）。
+   */
+  privateHost?: string
+  /** 合い言葉つきの URL が開かれたときに呼ばれる。 */
+  onOpened?: () => void
   /** 〔終了する〕が押されたときに呼ばれる。 */
   onQuit?: () => void
 }
@@ -44,6 +57,13 @@ const MAX_UPLOAD_BYTES = 300 * 1024 ** 2
 
 const STEP_INDEX: Partial<Record<Step, number>> = { connect: 0, trust: 0, location: 1, package: 2, confirm: 3 }
 
+/**
+ * その名前でこのサーバーに届くかを、転送用のファイルが確かめるための画像（1×1 の GIF）。
+ * `<乱数>.localhost` のような名前を引けないブラウザーがあるので、開く前に確かめる。
+ */
+export const PROBE_PATH = '/reachable.gif'
+const PROBE_IMAGE = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64')
+
 type Env = { Variables: { nonce: string } }
 
 export function createToken(): string {
@@ -52,8 +72,9 @@ export function createToken(): string {
 
 export function createApp(options: AppOptions): Hono<Env> {
   const { session, token } = options
-  const hosts = new Set(options.hosts.map((host) => host.toLowerCase()))
-  const origins = new Set(options.hosts.map((host) => `http://${host.toLowerCase()}`))
+  const privateHost = options.privateHost?.toLowerCase()
+  const hosts = new Set([...options.hosts, ...(privateHost ? [privateHost] : [])].map((host) => host.toLowerCase()))
+  const origins = new Set([...hosts].map((host) => `http://${host}`))
   // ポートごとに名前を変える（Cookie はポートを区別しないので、同時に動かした別の起動と混ざらないように）。
   const cookieName = `mt_updater_${options.hosts[0]?.split(':')[1] ?? '0'}`
   const app = new Hono<Env>()
@@ -80,6 +101,8 @@ export function createApp(options: AppOptions): Hono<Env> {
 
   // ブラウザーが自動で取りに来るアイコン。無いことだけを伝える。
   app.get('/favicon.ico', (c) => c.body(null, 204))
+  // 中身に意味は無いので、合い言葉が無くても返す。
+  app.get(PROBE_PATH, (c) => c.body(PROBE_IMAGE, 200, { 'Content-Type': 'image/gif' }))
 
   // 起動した本人のブラウザーからの操作だけを受け付ける。
   app.use(async (c, next) => {
@@ -91,10 +114,18 @@ export function createApp(options: AppOptions): Hono<Env> {
     if (c.req.method === 'GET' && c.req.path === '/' && c.req.query('token') !== undefined) {
       if (!sameToken(c.req.query('token'), token)) return forbidden()
       setCookie(c, cookieName, token, { httpOnly: true, sameSite: 'Strict', path: '/' })
-      // 合い言葉を、アドレス欄と履歴に残さない。
-      return c.redirect('/', 303)
+      // 同じポートで以前に動いていたサーバーの応答が、ブラウザーのキャッシュに残っていても使わせない
+      // （`127.0.0.1:<ポート>` は、ポートが同じなら、ほかのサーバーと同じ保存場所になる）。
+      c.header('Clear-Site-Data', '"cache"')
+      options.onOpened?.()
+      // 合い言葉を、アドレス欄と履歴に残さないよう、合い言葉の無い URL に移す。
+      //
+      // 303 では移さない。起動のときは手元の転送用のファイルからここに来るので、ブラウザーは
+      // 「ほかのサイトから始まった移動」として扱い、303 の先にも SameSite=Strict の Cookie を
+      // 送らない。この画面（自分のサイト）から移れば、Cookie が送られる。
+      return render(c, <EnterPage nonce={c.get('nonce')} />)
     }
-    if (!sameToken(getCookie(c, cookieName), token)) return forbidden()
+    if (!cookieValues(c.req.header('cookie'), cookieName).some((value) => sameToken(value, token))) return forbidden()
 
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
       // ほかのサイトのページから送られたフォームを受け付けない。
@@ -107,8 +138,12 @@ export function createApp(options: AppOptions): Hono<Env> {
   })
 
   app.get('/', async (c) => {
+    // 入り口の画面が、キャッシュに残った以前の `/` を捨てさせるために読みに来る（`EnterPage`）。
+    if (c.req.header(REFRESH_HEADER) !== undefined) return c.body(null, 204)
+
     const nonce = c.get('nonce')
     const error = session.takeError()
+    const host = (c.req.header('host') ?? '').toLowerCase()
     const page = (children: Child, stepIndex = STEP_INDEX[session.step]): Promise<Response> =>
       render(
         c,
@@ -117,6 +152,7 @@ export function createApp(options: AppOptions): Hono<Env> {
           stepIndex={stepIndex}
           destination={session.destination}
           controls={session.job?.status !== 'running'}
+          sharedName={host === privateHost ? undefined : host.replace(/:\d+$/, '')}
           error={error}
         >
           {children}
@@ -300,6 +336,22 @@ export function createApp(options: AppOptions): Hono<Env> {
   app.notFound((c) => render(c, <MessagePage nonce={c.get('nonce')} heading={m.app.notFound} />, 404))
 
   return app
+}
+
+/**
+ * その名前の Cookie の値をすべて返す。
+ *
+ * 同じ名前の Cookie は、複数届くことがある（ほかのポートや、上位の名前 `localhost` で動く
+ * ページが、同じ名前のものを置ける）。先頭の 1 つだけを見ると、それを置かれただけで本人の
+ * ブラウザーまで断ってしまうので、どれかが合っていればよいことにする。
+ */
+function cookieValues(header: string | undefined, name: string): string[] {
+  const values: string[] = []
+  for (const pair of (header ?? '').split(';')) {
+    const index = pair.indexOf('=')
+    if (index !== -1 && pair.slice(0, index).trim() === name) values.push(pair.slice(index + 1).trim())
+  }
+  return values
 }
 
 function sameToken(given: string | undefined, expected: string): boolean {
