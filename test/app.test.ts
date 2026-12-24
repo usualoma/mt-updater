@@ -259,6 +259,14 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
 })
 
 describe('接続', () => {
+  it('パスワードを、ブラウザーに保存しないよう伝える', async () => {
+    const html = await client.page()
+
+    // 保存を止める指定は付けるが、ブラウザーが従うとは限らないので、言葉でも伝える。
+    expect(html).toMatch(/<input type="password" id="password" name="password" autocomplete="off"/)
+    expect(html).toContain(m.connect.browserSaveNote)
+  })
+
   it('初めてのサーバーでは、ホスト鍵の指紋を見せて承認を求める', async () => {
     const html = await client.post('/connect', connectFields())
 

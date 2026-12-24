@@ -262,6 +262,8 @@ export const ConnectView: FC<{ draft: Partial<Profile> | undefined; profiles: Pr
             </div>
           </details>
           <p class="help">{text.secretsNote}</p>
+          {/* 保存を止める指定（autocomplete="off"）は、ブラウザーが従うとは限らない。 */}
+          <p class="help">{text.browserSaveNote}</p>
           <div class="actions">
             <button class="primary" data-busy={text.submitBusy}>
               {text.submit}
