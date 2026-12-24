@@ -6,8 +6,8 @@ import type { LogKind } from '../core/run-record.js'
  */
 export const m = {
   app: {
-    title: 'MT 更新ツール',
-    unofficial: 'シックス・アパート公式のツールではありません。',
+    title: 'MT 更新ツール（@usualoma/mt-updater）',
+    unofficial: 'このツールは、シックス・アパートが提供しているものではありません。',
     quit: '終了する',
     quitDone: '終了しました。このタブは閉じてかまいません。',
     quitDoneDetail: 'もう一度使うときは、ターミナルで同じコマンドを実行してください。',
@@ -33,7 +33,7 @@ export const m = {
     ].join('\n'),
     unknownOption: (option: string) => `分からないオプションです: ${option}`,
     started: (version: string) =>
-      `MT 更新ツール ${version} を起動しました。ブラウザーが開かないときは、次の URL を開いてください。`,
+      `MT 更新ツール（@usualoma/mt-updater）${version} を起動しました。ブラウザーが開かないときは、次の URL を開いてください。`,
     howToStop: '終了するには、画面の〔終了する〕を押すか、ここで Ctrl+C を押します。',
     stopping: '終了しています…',
     failed: (message: string) => `起動できませんでした: ${message}`,
