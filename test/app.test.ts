@@ -619,22 +619,26 @@ describe('更新と復元', () => {
     const events = await client.request('/events')
     expect(events.headers.get('content-type')).toContain('text/event-stream')
     const reader = (events.body as ReadableStream<Uint8Array>).getReader()
-    const first = new TextDecoder().decode((await reader.read()).value)
-    expect(first).toContain('event: progress')
-    expect(first).toContain('data-phase=\\"upload\\"')
+    /** その文字が現れるまで読む。 */
+    const readUntil = async (text: string): Promise<string> => {
+      let received = ''
+      while (!received.includes(text)) {
+        const { value, done } = await reader.read()
+        if (done) throw new Error(`「${text}」が届く前に、接続が閉じました:\n${received}`)
+        received += new TextDecoder().decode(value)
+      }
+      return received
+    }
+    // 送信の段階に入るまでの進み具合も届くので、その段階の表示が届くまで読む。
+    expect(await readUntil('data-phase=\\"upload\\"')).toContain('event: progress\ndata: ')
 
     // 実行中に別の操作はできない。
     expect(await client.post('/disconnect')).toContain(m.job.alreadyRunning)
 
     await client.post('/job/abort')
     release()
-    let rest = ''
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      rest += new TextDecoder().decode(value)
-    }
-    expect(rest).toContain('event: finished')
+    await readUntil('event: finished')
+    await reader.cancel()
 
     const aborted = await finished()
     expect(aborted).toContain(m.job.updateAborted)
@@ -694,6 +698,53 @@ describe('mt-static の場所が分からないとき', () => {
     expect(textOf(confirm)).toContain(m.confirm.staticSources.user as string)
     // 入力した場所は、次回のために保存する。
     expect((await store.loadConfig()).profiles[0]?.staticDir).toBe(elsewhere.staticDir)
+  })
+})
+
+describe('開いている画面とのつながり', () => {
+  /** 最初に届く分だけを読んで、接続を閉じる。 */
+  const firstEvents = async (response: Response): Promise<string> => {
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader()
+    let received = ''
+    while (!received.includes('event: finished')) {
+      const { value, done } = await reader.read()
+      if (done) break
+      received += new TextDecoder().decode(value)
+    }
+    await reader.cancel()
+    return received
+  }
+
+  it('画面とつないだままにして、最初に、この起動を見分ける値を名乗る', async () => {
+    const html = await client.page()
+    const instance = html.match(/<html lang="ja" data-instance="([0-9a-f]{32})">/)?.[1]
+    expect(instance).toBeDefined()
+
+    // 処理を実行していなくても、閉じない（終了したときに切れることで、画面が終了を知る）。
+    const received = await firstEvents(await client.request('/events'))
+
+    expect(received.startsWith(`event: hello\ndata: {"instance":"${instance}"}`)).toBe(true)
+    expect(received).toContain('event: finished')
+  })
+
+  it('この起動を見分ける値は、起動のたびに違い、合い言葉が無ければ教えない', async () => {
+    const other = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    await other.open(TOKEN)
+    const instanceOf = (html: string): string | undefined => html.match(/data-instance="([^"]+)"/)?.[1]
+
+    expect(instanceOf(await other.page())).not.toBe(instanceOf(await client.page()))
+    const refused = await stranger.request('/events')
+    expect(refused.status).toBe(403)
+    expect(await refused.text()).not.toContain('data-instance')
+  })
+
+  it('画面のスクリプトは、接続が切れたら入力を止め、つなぎ直さない', async () => {
+    const html = await client.page()
+
+    expect(html).toContain('source.onerror = retire;')
+    expect(html).toContain('if (retired || !verified) { event.preventDefault(); return; }')
+    expect(html).toContain(JSON.stringify(m.app.disconnected))
   })
 })
 

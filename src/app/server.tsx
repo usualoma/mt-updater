@@ -77,6 +77,8 @@ export function createApp(options: AppOptions): Hono<Env> {
   const origins = new Set([...hosts].map((host) => `http://${host}`))
   // ポートごとに名前を変える（Cookie はポートを区別しないので、同時に動かした別の起動と混ざらないように）。
   const cookieName = `mt_updater_${options.hosts[0]?.split(':')[1] ?? '0'}`
+  // この起動を見分ける値。合い言葉を持つ画面にだけ教える（画面が、つないだ相手を確かめるのに使う）。
+  const instance = randomBytes(16).toString('hex')
   const app = new Hono<Env>()
 
   const render = async (c: Context<Env>, node: Child, status: 200 | 403 | 404 = 200): Promise<Response> =>
@@ -149,6 +151,7 @@ export function createApp(options: AppOptions): Hono<Env> {
         c,
         <Page
           nonce={nonce}
+          instance={instance}
           stepIndex={stepIndex}
           destination={session.destination}
           controls={session.job?.status !== 'running'}
@@ -294,18 +297,31 @@ export function createApp(options: AppOptions): Hono<Env> {
   app.post('/restore/start', action(() => session.startRestore()))
   app.post('/restore/cancel', action(() => session.backToPackages()))
 
-  // 実行中の処理の進み具合を送り続ける。終わったら知らせて閉じる。
+  // 開いている画面と、つないだままにする。実行中の処理があれば、進み具合を送り続ける。
+  //
+  // このプロセスが終了すると、接続が切れる。画面はそれを見て、自分を使えなくする（終了した後に
+  // 同じポートで待ち受けた別のプログラムへ、入力を送ってしまわないように）。後から待ち受けた
+  // 相手は、切れた接続をつなぎ直せないし、最初に送る `instance` も知らない。
   app.get('/events', (c) =>
     streamSSE(c, async (stream) => {
       let wake: (() => void) | undefined
       const unsubscribe = session.subscribe(() => wake?.())
       stream.onAbort(() => wake?.())
       try {
+        await stream.writeSSE({ event: 'hello', data: JSON.stringify({ instance }) })
+        let idle = false
         for (;;) {
           const snapshot = session.snapshot()
-          if (!snapshot || snapshot.status !== 'running') break
-          const html = String(await (<JobProgress snapshot={snapshot} />))
-          await stream.writeSSE({ event: 'progress', data: JSON.stringify({ html }) })
+          if (snapshot?.status === 'running') {
+            const html = String(await (<JobProgress snapshot={snapshot} />))
+            await stream.writeSSE({ event: 'progress', data: JSON.stringify({ html }) })
+            idle = false
+          } else {
+            // 実行中の処理が無い。処理を表示している画面は、これを受け取って読み直す。
+            // 2 度目からは、つながっていることが分かるように送るだけ。
+            await stream.writeSSE({ event: idle ? 'ping' : 'finished', data: '{}' })
+            idle = true
+          }
           if (stream.aborted || stream.closed) return
           // 知らせが無くても、つながっていることが分かるように、ときどき送る。
           let timer: NodeJS.Timeout | undefined
@@ -316,7 +332,6 @@ export function createApp(options: AppOptions): Hono<Env> {
           clearTimeout(timer)
           if (stream.aborted || stream.closed) return
         }
-        await stream.writeSSE({ event: 'finished', data: '{}' })
       } finally {
         unsubscribe()
       }

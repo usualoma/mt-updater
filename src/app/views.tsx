@@ -24,6 +24,8 @@ const dateLabel = (iso: string): string =>
 
 interface PageProps {
   nonce: string
+  /** この起動を見分ける値（画面のスクリプトが、つないだ相手を確かめるのに使う） */
+  instance: string
   /** 手順の何番目か（0 始まり）。手順の外の画面では undefined。 */
   stepIndex?: number | undefined
   destination?: Destination | undefined
@@ -35,8 +37,17 @@ interface PageProps {
   children?: Child
 }
 
-export const Page: FC<PageProps> = ({ nonce, stepIndex, destination, controls = true, sharedName, error, children }) => (
-  <html lang="ja">
+export const Page: FC<PageProps> = ({
+  nonce,
+  instance,
+  stepIndex,
+  destination,
+  controls = true,
+  sharedName,
+  error,
+  children,
+}) => (
+  <html lang="ja" data-instance={instance}>
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />

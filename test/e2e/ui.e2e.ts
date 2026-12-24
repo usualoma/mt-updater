@@ -227,6 +227,42 @@ for (const worker of [false, true]) {
   })
 }
 
+it('ツールが終了したら、開いたままの画面は使えなくなり、同じポートの別のプログラムには何も送らない', async () => {
+  const earlier = await startApp({ storeDir: join(temp.dir, 'home-earlier') })
+  const port = earlier.port
+  const context = await browser.newContext()
+  /** 終了した後に、同じポートで待ち受けた別のプログラムに届いた要求 */
+  const received: string[] = []
+  const impostor = createServer((request, response) => {
+    received.push(`${request.method} ${request.url}`)
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    response.end('event: finished\ndata: {}\n\n')
+  })
+  try {
+    const tab = await context.newPage()
+    await tab.goto(earlier.url)
+    await tab.getByLabel(m.connect.host).fill('mt.example.com')
+    await tab.getByLabel(m.connect.username).fill('mt')
+    await tab.locator('#password').fill(PASSWORD)
+
+    await earlier.close()
+    await tab.getByText(m.app.disconnected).waitFor()
+    expect(await tab.locator('#password').inputValue()).toBe('')
+    expect(await tab.getByRole('button', { name: m.connect.submit }).isDisabled()).toBe(true)
+
+    // 空いたポートを、別のプログラムが取る。画面は、つなぎ直さず、フォームも送らない。
+    await new Promise<void>((resolve) => impostor.listen(port, '127.0.0.1', resolve))
+    await tab.evaluate('document.querySelector("form[action$=connect]").requestSubmit()')
+    await tab.waitForTimeout(4000)
+    expect(received).toEqual([])
+    expect(tab.url()).toBe(`http://127.0.0.1:${port}/`)
+  } finally {
+    await context.close()
+    await earlier.close()
+    if (impostor.listening) await new Promise((resolve) => impostor.close(resolve))
+  }
+})
+
 it('接続から、更新、復元、終了までを画面で操作できる', async () => {
   const before = fs.snapshot()
 
