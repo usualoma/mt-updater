@@ -1,4 +1,4 @@
-import { rm, stat as statLocal } from 'node:fs/promises'
+import { open, rm, stat as statLocal, type FileHandle } from 'node:fs/promises'
 import { Readable, Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { TLSSocket, type ConnectionOptions } from 'node:tls'
@@ -296,7 +296,7 @@ export class FtpsRemoteFs implements RemoteFs {
     const target = safePath(path)
     await this.transfer(target, missingFileReason(target), async (session) => {
       try {
-        await session.client.downloadTo(localPath, target)
+        await downloadToLocalFile(session.client, target, localPath)
       } catch (error) {
         // 途中までのファイルを、完全なものと取り違えないように消す。
         await rm(localPath, { force: true }).catch(() => undefined)
@@ -307,9 +307,9 @@ export class FtpsRemoteFs implements RemoteFs {
 
   async upload(localPath: string, path: string): Promise<void> {
     const target = safePath(path)
-    let empty: boolean
+    let size: number
     try {
-      empty = (await statLocal(localPath)).size === 0
+      size = (await statLocal(localPath)).size
     } catch (error) {
       throw new RemoteFsError('EUNKNOWN', `手元のファイルを読めません: ${messageOf(error)}`, { cause: error })
     }
@@ -318,7 +318,8 @@ export class FtpsRemoteFs implements RemoteFs {
       whyNotWritable(session, target, cause)
     await this.transfer(target, explain, async (session) => {
       try {
-        await session.client.uploadFrom(empty ? emptySource(session.client) : localPath, target)
+        if (size === 0) await session.client.uploadFrom(emptySource(session.client), target)
+        else await uploadLocalFile(session.client, localPath, size, target)
       } catch (error) {
         if (!isFileUnavailable(error)) throw error
         throw (await explain(session, error)) ?? refused(error, target, 'EACCES')
@@ -554,6 +555,51 @@ function emptySource(client: Client): Readable {
       }
     },
   })
+}
+
+/**
+ * 手元のファイルを送る。ファイルは自分で開き、basic-ftp には開いたものを渡す。
+ *
+ * basic-ftp にパスを渡して開かせると、転送の途中で接続が切れたときに、basic-ftp はファイルを
+ * 閉じるが、読み出しは止めない。開いたファイルや接続は OS が番号で管理していて、閉じた番号は
+ * すぐ次に開くもの（つなぎ直した接続など）に使われる。止まっていない読み出しは、その番号から
+ * 読もうとし、失敗すると後始末でその番号をもう一度閉じる。つまり、無関係の接続から応答を
+ * 横取りしたり、その接続を閉じたりする。Linux では、接続が切れた後の数回に 1 回、つなぎ直した
+ * 接続が応答を待ったまま止まるか、Node.js が異常終了した。
+ *
+ * 自分で開けば、転送が失敗した時点で読み出しを止めてから閉じられる。FileHandle は閉じたことを
+ * 覚えているので、何度閉じても、他のものを閉じることはない。
+ */
+async function uploadLocalFile(client: Client, localPath: string, size: number, target: string): Promise<void> {
+  const file = await open(localPath, 'r')
+  const source = file.createReadStream()
+  try {
+    await client.uploadFrom(source, target)
+  } finally {
+    await closeLocalFile(file, source)
+  }
+  // 送っている間に手元のファイルが短くなると、サーバーにも接続にも分からないまま、途中までの
+  // 内容で「成功」になる。読んだ大きさを確かめる。
+  if (source.bytesRead !== size) {
+    throw new RemoteFsError('EUNKNOWN', `送っている間に、手元のファイルが変わりました: ${localPath}`)
+  }
+}
+
+/** 手元のファイルに読み出す。自分でファイルを開く理由は uploadLocalFile と同じ（こちらは書き込みが残る）。 */
+async function downloadToLocalFile(client: Client, target: string, localPath: string): Promise<void> {
+  const file = await open(localPath, 'w')
+  const sink = file.createWriteStream()
+  try {
+    await client.downloadTo(sink, target)
+  } finally {
+    await closeLocalFile(file, sink)
+  }
+}
+
+/** 読み書きを止めて、閉じ終わるまで待つ。この後で、同じファイルを読んだり消したりするため。 */
+async function closeLocalFile(file: FileHandle, stream: Readable | Writable): Promise<void> {
+  stream.destroy()
+  await file.close().catch(() => undefined)
 }
 
 /** コマンドに改行などを紛れ込ませないよう、制御文字を含むパスは扱わない。 */

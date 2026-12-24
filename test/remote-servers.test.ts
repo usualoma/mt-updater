@@ -1,3 +1,5 @@
+// 読み込み時に node:fs を控えるライブラリより先に読み込む（理由は fd-watch.ts に）。
+import { duringLocalFileIo, watchDoubleCloses } from './support/fd-watch.js'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -80,6 +82,16 @@ async function workOn(server: TestServer, overrides: object = {}): Promise<{ fs:
   await fs.mkdir(root)
   created.push({ fs, path: root })
   return { fs, root }
+}
+
+/** 開いている接続を、こちらから切る。進行中の操作は失敗し、次の操作でつなぎ直す。 */
+function dropConnections(fs: RemoteFs): void {
+  const internals = fs as unknown as {
+    session?: { client: { destroy(): void } }
+    sessions?: Set<{ client: { close(): void } }>
+  }
+  internals.session?.client.destroy()
+  for (const session of internals.sessions ?? []) session.client.close()
 }
 
 async function connectErrorOf(config: ConnectionConfig): Promise<ConnectError> {
@@ -421,12 +433,7 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('実サーバーでの更新と復元', (
         let dropped = false
         const drop = (): void => {
           dropped = true
-          const internals = fs as unknown as {
-            session?: { client: { destroy(): void } }
-            sessions?: Set<{ client: { close(): void } }>
-          }
-          internals.session?.client.destroy()
-          for (const session of internals.sessions ?? []) session.client.close()
+          dropConnections(fs)
         }
 
         const result = await applyUpdate({
@@ -454,6 +461,54 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('実サーバーでの更新と復元', (
         expect(after[remotePathFor(layout, 'mt.cgi')]).toMatch(/^700 /)
         expect(Object.keys(after).filter((path) => path.includes('.mt-updater-tmp-'))).toEqual([])
       })
+    })
+  }
+})
+
+/**
+ * FTPS で、転送の途中で接続が切れても、手元のファイルを 2 回閉じないこと。
+ *
+ * 切れた後に、操作が応答を待ったまま止まったり、Node.js が異常終了したりしたことがある。
+ * basic-ftp に手元のファイルを開かせると、切れたときに basic-ftp がファイルを閉じるが、読み出しは
+ * 止めない。読み出しは閉じた後の番号を読もうとして失敗し、後始末でもう一度閉じる。その間に
+ * つなぎ直した接続が同じ番号を使っていると、その接続を閉じてしまう。
+ * 害が出るのは Linux で数回に 1 回なので、「2 回閉じたこと」を見つける（fd-watch.ts）。
+ */
+describe.skipIf(!TEST_SERVERS_ENABLED)('FTPS の転送の途中で接続が切れたときの、手元のファイルの後始末', () => {
+  for (const server of [vsftpdServer, proftpdServer]) {
+    it(`${server.name}：手元のファイルを 2 回閉じない`, async () => {
+      const { fs, root } = await workOn(server)
+      const size = 16 * 1024 * 1024
+      const large = join(dir, 'large')
+      await writeFile(large, randomBytes(size))
+      await fs.upload(large, `${root}/large`)
+
+      const watch = watchDoubleCloses()
+      const outcomes: string[] = []
+      /** 手元のファイルを読んでいる（書いている）最中に切る。 */
+      const interrupted = async (kind: 'read' | 'write', transfer: () => Promise<void>): Promise<void> => {
+        const io = duringLocalFileIo(kind, () => dropConnections(fs))
+        try {
+          await transfer()
+          outcomes.push('finished')
+        } catch {
+          outcomes.push('interrupted')
+        } finally {
+          io.stop()
+        }
+      }
+      for (let round = 0; round < 3; round++) {
+        await interrupted('read', () => fs.upload(large, `${root}/up-${round}`))
+        await interrupted('write', () => fs.download(`${root}/large`, join(dir, `down-${round}`)))
+      }
+      // 読み出しが後から閉じることがあるので、少し待ってから数える。
+      await delay(100)
+
+      expect(outcomes).toEqual(Array.from({ length: 6 }, () => 'interrupted'))
+      expect(watch.stop()).toEqual([])
+      // 切れた後も、続けて使える。
+      await fs.upload(large, `${root}/after`)
+      expect((await fs.stat(`${root}/after`))?.size).toBe(size)
     })
   }
 })
