@@ -31,7 +31,13 @@ header.top {
 header.top h1 { font-size: 16px; margin: 0; margin-right: auto; }
 header.top .where { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 header.top form { margin: 0; }
-main { max-width: 800px; margin: 0 auto; padding: 24px 24px 64px; }
+main { max-width: 800px; margin: 0 auto; padding: 16px 24px 64px; }
+/* どの画面でも最初に目に入る位置に出す、控えめなお知らせ */
+p.notice {
+  margin: 0 0 16px; padding: 6px 12px; font-size: 13px; color: var(--muted);
+  background: var(--code-bg); border-radius: 6px;
+}
+p.notice::before { content: "ⓘ "; }
 ol.steps {
   display: flex; flex-wrap: wrap; gap: 4px 20px; list-style: none; padding: 0; margin: 0 0 20px;
   color: var(--muted); font-size: 13px; counter-reset: step;
@@ -122,7 +128,7 @@ form.is-busy .busy-note { display: block; }
 /* 幅の狭い画面 */
 @media (max-width: 560px) {
   header.top { padding: 10px 16px; }
-  main { padding: 16px 12px 48px; }
+  main { padding: 12px 12px 48px; }
   section.panel { padding: 16px; }
   dl.facts { grid-template-columns: 1fr; gap: 0; }
   dl.facts dt { font-size: 13px; margin-top: 8px; }

@@ -57,6 +57,7 @@ export const Page: FC<PageProps> = ({ nonce, stepIndex, destination, controls = 
         )}
       </header>
       <main>
+        <p class="notice">{m.app.unofficial}</p>
         {stepIndex !== undefined && (
           <ol class="steps">
             {m.steps.map((label, index) => (
@@ -94,6 +95,7 @@ export const MessagePage: FC<{ nonce: string; heading: string; detail?: string }
         <h1>{m.app.title}</h1>
       </header>
       <main>
+        <p class="notice">{m.app.unofficial}</p>
         <section class="panel">
           <h2>{heading}</h2>
           {detail && <p class="lead">{detail}</p>}

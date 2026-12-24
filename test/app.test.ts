@@ -124,6 +124,15 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
     expect(await response.text()).toContain(m.app.forbidden)
   })
 
+  it('どの画面にも、公式のツールではないことを出す', async () => {
+    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    const visitor = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    await visitor.open(TOKEN)
+
+    expect(await (await stranger.request('/')).text()).toContain(m.app.unofficial)
+    expect(await visitor.page()).toContain(m.app.unofficial)
+  })
+
   it('合い言葉が違えば断る', async () => {
     const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
 

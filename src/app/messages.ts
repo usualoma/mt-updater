@@ -7,6 +7,7 @@ import type { LogKind } from '../core/run-record.js'
 export const m = {
   app: {
     title: 'MT 更新ツール',
+    unofficial: 'シックス・アパート公式のツールではありません。',
     quit: '終了する',
     quitDone: '終了しました。このタブは閉じてかまいません。',
     quitDoneDetail: 'もう一度使うときは、ターミナルで同じコマンドを実行してください。',
