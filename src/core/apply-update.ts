@@ -15,6 +15,7 @@ import {
   writeRunRecord,
   type LogEntry,
   type OriginalState,
+  type RunLogError,
   type RunRecord,
 } from './run-record.js'
 
@@ -39,6 +40,8 @@ export type UpdateErrorCode =
   | 'UNEXPECTED_DIRECTORY'
   /** 再試行しても処理できなかった */
   | 'FILE_FAILED'
+  /** 手元の実行ログ（log.jsonl）に書き込めなくなった */
+  | 'LOG_FAILED'
   | 'ABORTED'
 
 export class UpdateError extends Error {
@@ -126,6 +129,7 @@ class UpdateRun {
   private readonly skipVerify: boolean
 
   private record!: RunRecord
+  private log!: RunLog
   private reporter!: Reporter<UpdatePhase>
   private ops!: RemoteOps
 
@@ -152,7 +156,7 @@ class UpdateRun {
     await ensureRunDir(this.runDir)
     this.record = await this.openRecord()
     await mkdir(this.localTempDir, { recursive: true })
-    const log = new RunLog(this.runDir)
+    const log = (this.log = new RunLog(this.runDir))
     this.reporter = new Reporter(log, this.options.onEvent)
     this.ops = new RemoteOps({
       fs: this.options.fs,
@@ -160,10 +164,13 @@ class UpdateRun {
       concurrency: this.options.concurrency,
       attempts: this.options.attempts,
       retryDelayMs: this.options.retryDelayMs,
-      signal: this.options.signal,
+      // ログに書けなくなったときも、中断の指示と同じ区切り（次の操作を始める前）で止める。
+      signal: this.options.signal ? AbortSignal.any([this.options.signal, log.signal]) : log.signal,
       write: this.reporter.write,
     })
     try {
+      // ログを開けることを確かめてから始める。
+      await log.flush()
       await writeRunRecord(this.runDir, this.record)
       await this.saveChecksumsBefore()
 
@@ -417,6 +424,9 @@ class UpdateRun {
   /** 新しい CHECKSUMS は最後に置く。途中で失敗しても、接続先の CHECKSUMS は古いまま残る。 */
   private async uploadChecksums(): Promise<void> {
     const progress = this.reporter.startPhase('checksums', 1)
+    // ここまでのログが書けていることを確かめる。書けていなければ、CHECKSUMS が古いうちに止める。
+    // 新しい CHECKSUMS を置いた後は、ログに書けなくても、更新は完了として残す。
+    await this.log.flush()
     await this.ops.withRetry(CHECKSUMS_FILE, () => this.putFile(CHECKSUMS_FILE, join(this.pkg.root, CHECKSUMS_FILE)))
     this.reporter.write('info', 'uploaded', CHECKSUMS_FILE)
     progress()
@@ -437,6 +447,10 @@ class UpdateRun {
 
   private toUpdateError(error: unknown): UpdateError {
     if (error instanceof UpdateError) return error
+    if (this.log.signal.aborted) {
+      const reason = this.log.signal.reason as RunLogError
+      return new UpdateError('LOG_FAILED', reason.message, { cause: reason })
+    }
     if (this.ops.aborted) return new UpdateError('ABORTED', '更新を中断しました。', { cause: error })
     if (error instanceof RemoteOpError) {
       return new UpdateError('FILE_FAILED', error.message, { path: error.path, cause: error.cause })

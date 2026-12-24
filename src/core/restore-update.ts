@@ -11,6 +11,7 @@ import {
   RunLog,
   writeRunRecord,
   type LogEntry,
+  type RunLogError,
   type RunRecord,
 } from './run-record.js'
 
@@ -45,6 +46,8 @@ export type RestoreErrorCode =
   | 'CHECKSUMS_CHANGED'
   /** 再試行しても処理できなかった */
   | 'FILE_FAILED'
+  /** 手元の実行ログ（log.jsonl）に書き込めなくなった */
+  | 'LOG_FAILED'
   | 'ABORTED'
 
 export class RestoreError extends Error {
@@ -142,6 +145,7 @@ async function existsLocally(path: string): Promise<boolean> {
 
 class RestoreRun {
   private readonly runDir: string
+  private log!: RunLog
   private reporter!: Reporter<RestorePhase>
   private ops!: RemoteOps
 
@@ -163,7 +167,7 @@ class RestoreRun {
     await this.requireBackups(toPutBack)
     await this.requireUploadedChecksums()
 
-    const log = new RunLog(this.runDir)
+    const log = (this.log = new RunLog(this.runDir))
     this.reporter = new Reporter(log, this.options.onEvent)
     this.ops = new RemoteOps({
       fs: this.options.fs,
@@ -171,12 +175,15 @@ class RestoreRun {
       concurrency: this.options.concurrency,
       attempts: this.options.attempts,
       retryDelayMs: this.options.retryDelayMs,
-      signal: this.options.signal,
+      // ログに書けなくなったときも、中断の指示と同じ区切り（次の操作を始める前）で止める。
+      signal: this.options.signal ? AbortSignal.any([this.options.signal, log.signal]) : log.signal,
       write: this.reporter.write,
     })
     this.record.restore = { status: 'running', startedAt: new Date().toISOString() }
     let checksums: RestoreResult['checksums']
     try {
+      // ログを開けることを確かめてから始める。
+      await log.flush()
       await writeRunRecord(this.runDir, this.record)
       for (const relativePath of skipped) this.reporter.write('warn', 'restore-skipped', relativePath)
 
@@ -330,6 +337,9 @@ class RestoreRun {
   /** CHECKSUMS は最後に戻す。途中で失敗しても、接続先の CHECKSUMS は更新で置いたもののまま残る。 */
   private async restoreChecksums(): Promise<RestoreResult['checksums']> {
     const progress = this.reporter.startPhase('checksums', 1)
+    // ここまでのログが書けていることを確かめる。書けていなければ、CHECKSUMS を戻す前に止める。
+    // CHECKSUMS を戻した後は、ログに書けなくても、復元は完了として残す。
+    await this.log.flush()
     if (this.record.hadChecksums) {
       await this.ops.withRetry(CHECKSUMS_FILE, () => this.putFile(CHECKSUMS_FILE, checksumsBeforePathOf(this.runDir)))
       this.reporter.write('info', 'restored', CHECKSUMS_FILE)
@@ -352,6 +362,10 @@ class RestoreRun {
 
   private toRestoreError(error: unknown): RestoreError {
     if (error instanceof RestoreError) return error
+    if (this.log.signal.aborted) {
+      const reason = this.log.signal.reason as RunLogError
+      return new RestoreError('LOG_FAILED', reason.message, { cause: reason })
+    }
     if (this.ops.aborted) return new RestoreError('ABORTED', '復元を中断しました。', { cause: error })
     if (error instanceof RemoteOpError) {
       return new RestoreError('FILE_FAILED', error.message, { path: error.path, cause: error.cause })
