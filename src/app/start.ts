@@ -28,11 +28,10 @@ export interface RunningApp {
   /**
    * この起動だけの名前（`<乱数>.localhost`）で画面を開く URL（合い言葉を含む）。
    *
-   * Cookie はポートを区別しないので、`127.0.0.1` で開くと、同じブラウザーで開いた
-   * `127.0.0.1` のほかのポートのサーバーにも、合い言葉の入った Cookie が送られる。
-   * 名前は区別するので、ほかの誰も知らない名前で開けば、ほかのサーバーには送られない。
-   * 起動のたびに名前が変わるので、同じポートで以前に動いていたサーバーが、ブラウザーに
-   * 残したもの（Service Worker など）を引き継ぐこともない。
+   * `127.0.0.1:<ポート>` で開くと、同じポートで以前に動いていたサーバーと、ブラウザーの中の
+   * 保存場所を共有する。起動のたびに名前が変わるので、以前のサーバーがブラウザーに残したもの
+   * （Service Worker など）を引き継がない。Cookie も、この名前だけに結び付く（どちらの URL で
+   * 開いても、Cookie は起動のたびに変わる経路に限るので、ほかのポートのサーバーには送られない）。
    *
    * この名前がどこに届くかは、ブラウザーが決める。自分でこのコンピューターに向けると
    * 分かっているブラウザーでだけ使うよう、転送用のファイルが確かめる（`launchPageOf`）。
@@ -183,8 +182,9 @@ export interface LaunchTargets {
  * そのほかのブラウザーと、スクリプトが動かないブラウザーでは、すぐに `fallback` に移る。
  *
  * `preferred` を使えるはずのブラウザーで `probe` を読み込めなかったときは、勝手に `fallback` には
- * 移らない（確かめを遅らせたり失敗させたりするだけで、Cookie がポートを区別しない開き方に
- * 落とせてしまうため）。開けなかったことを知らせて、どうするかを選んでもらう。
+ * 移らない（確かめを遅らせたり失敗させたりするだけで、同じポートで以前に動いていたサーバーと
+ * ブラウザーの中の保存場所を共有する開き方に、落とせてしまうため）。開けなかったことを知らせて、
+ * どうするかを選んでもらう。
  */
 export function launchPageOf(targets: LaunchTargets): string {
   const attribute = (value: string): string =>
@@ -207,7 +207,6 @@ export function launchPageOf(targets: LaunchTargets): string {
     `<p>${m.app.launchFailed}</p>`,
     `<p><button type="button" id="retry">${m.app.launchRetry}</button></p>`,
     `<p><a href="${fallback}">${m.app.launchFallback}</a></p>`,
-    `<p>${m.app.launchFallbackNote}</p>`,
     '</div>',
     '<script>',
     '(function () {',

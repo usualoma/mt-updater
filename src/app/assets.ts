@@ -145,29 +145,23 @@ form:not(:has(#auth-key:checked)) .needs-key,
 form:has(#protocol-ftps:checked) .needs-key { display: none; }
 `
 
-/** 画面を作らずに、`/` のキャッシュだけを捨てさせる要求に付けるヘッダー */
-export const REFRESH_HEADER = 'x-mt-updater-refresh'
-
 /** 片付けが終わらなくても、この時間で先へ進む */
 const ENTER_TIMEOUT_MS = 3000
 
 /**
- * 合い言葉を受け取った直後の画面で動かすスクリプト。片付けてから `/` に移る。
- * - 登録されている Service Worker を外す（このツールは登録しない。あれば、以前のサーバーのもの）。
- * - `/` をキャッシュを使わずに読み直させて、残っている以前の応答を捨てさせる。
+ * 合い言葉を受け取った直後の画面で動かすスクリプト。片付けてから、画面の URL（`home`）に移る。
+ * 登録されている Service Worker を外す（このツールは登録しない。あれば、以前のサーバーのもの）。
  */
-export const enterScript = `
+export const enterScriptOf = (home: string): string => `
 (function () {
   var moved = false;
-  function go() { if (!moved) { moved = true; location.replace('/'); } }
+  function go() { if (!moved) { moved = true; location.replace(${JSON.stringify(home)}); } }
   setTimeout(go, ${ENTER_TIMEOUT_MS});
   var workers = navigator.serviceWorker;
   var unregistered = !workers ? Promise.resolve() : workers.getRegistrations().then(function (registrations) {
     return Promise.all(registrations.map(function (registration) { return registration.unregister(); }));
   });
-  unregistered.catch(function () {}).then(function () {
-    return fetch('/', { cache: 'reload', headers: { '${REFRESH_HEADER}': '1' } });
-  }).catch(function () {}).then(go);
+  unregistered.catch(function () {}).then(go);
 })();
 `
 
@@ -226,7 +220,7 @@ export const clientScript = `
 
   function watch() {
     var greeted = false;
-    source = new EventSource('/events');
+    source = new EventSource('events');
     // つないだ相手が、この画面を返したプロセスであることを確かめる。
     helloTimer = setTimeout(function () { if (!greeted) retire(); }, ${HELLO_TIMEOUT_MS});
     source.addEventListener('hello', function (event) {

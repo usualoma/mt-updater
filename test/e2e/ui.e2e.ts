@@ -104,6 +104,9 @@ afterAll(async () => {
   await temp?.cleanup()
 })
 
+/** その名前（`127.0.0.1:1234` など）で開いた画面の URL。経路は、起動のたびに変わる。 */
+const homeOf = (host: string): RegExp => new RegExp(`^http://${host.replaceAll('.', '\\.')}/s/[0-9a-f]{32}/$`)
+
 /**
  * 同じブラウザーで、このコンピューターのほかのポートのサーバーを開き、そこに届いた Cookie を返す。
  * 1 つも届かなければ、空の配列。
@@ -117,7 +120,9 @@ async function cookiesSentToAnotherPort(context: BrowserContext): Promise<string
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
     const tab = await context.newPage()
-    await tab.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`)
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    // ほかのサーバーは、画面の経路（`/s/<乱数>/`）を知らない。
+    for (const path of ['/', '/s/', `/s/${'0'.repeat(32)}/`, '/events']) await tab.goto(`${origin}${path}`)
     await tab.close()
   } finally {
     server.close()
@@ -144,17 +149,16 @@ it('この起動だけの名前で届かなかったときは、勝手に 127.0.
     await other.getByText(m.app.launchFailed).waitFor()
     expect(other.url()).toBe(pathToFileURL(launchPage).href)
 
-    // 自分で選べば、127.0.0.1 で開ける。開いた画面には、注意が出る。
+    // 自分で選べば、127.0.0.1 で開ける。
     await other.getByRole('link', { name: m.app.launchFallback }).click()
-    await other.waitForURL(`http://127.0.0.1:${app.port}/`)
-    await other.getByText(m.app.sharedAddress('127.0.0.1')).waitFor()
+    await other.waitForURL(homeOf(`127.0.0.1:${app.port}`))
     await expect.poll(() => other.getByLabel(m.connect.host).isVisible()).toBe(true)
   } finally {
     await context.close()
   }
 })
 
-it('名前がどこに届くかを確かめられないブラウザーでは、127.0.0.1 で開いて、注意を出す', async () => {
+it('名前がどこに届くかを確かめられないブラウザーでは、127.0.0.1 で開く。その Cookie も、ほかのポートには送られない', async () => {
   // `*.localhost` を OS に問い合わせるブラウザーでは、その名前がこのコンピューターに届くとは限らない。
   const launchPage = join(temp.dir, 'other-browser.html')
   await writeFile(
@@ -172,8 +176,12 @@ it('名前がどこに届くかを確かめられないブラウザーでは、1
   try {
     const other = await context.newPage()
     await other.goto(pathToFileURL(launchPage).href)
-    await other.waitForURL(`http://127.0.0.1:${app.port}/`)
-    await other.getByText(m.app.sharedAddress('127.0.0.1')).waitFor()
+    await other.waitForURL(homeOf(`127.0.0.1:${app.port}`))
+    await expect.poll(() => other.getByLabel(m.connect.host).isVisible()).toBe(true)
+    // Cookie はポートを区別しないが、起動のたびに変わる経路に結び付けてあるので、
+    // その経路を知らない、ほかのポートのサーバーへの要求には付かない。
+    expect((await context.cookies()).map((cookie) => cookie.path)).toEqual([new URL(other.url()).pathname])
+    expect(await cookiesSentToAnotherPort(context)).toEqual([])
   } finally {
     await context.close()
   }
@@ -211,14 +219,15 @@ for (const worker of [false, true]) {
       // 同じポートで、このツールを起動する（ターミナルの URL から開いたとき）。
       later = await startApp({ port, storeDir: join(temp.dir, `home-${port}`) })
       await tab.goto(later.url)
-      await tab.waitForURL(`http://127.0.0.1:${port}/`)
+      await tab.waitForURL(homeOf(`127.0.0.1:${port}`))
       expect(await tab.title()).toBe(m.app.title)
       await expect.poll(() => tab.getByLabel(m.connect.host).isVisible()).toBe(true)
       expect(await tab.evaluate('navigator.serviceWorker.getRegistrations().then(function (all) { return all.length; })')).toBe(0)
 
-      // 操作の後に戻る `/` でも、以前のページは出ない。
+      // 以前のサーバーが `/` で返していたページも、出ない（このツールは、`/` では画面を出さない）。
       await tab.goto(`http://127.0.0.1:${port}/`)
       expect(await tab.title()).toBe(m.app.title)
+      expect(await tab.textContent('h2')).toBe(m.app.forbidden)
     } finally {
       await context.close()
       await later?.close()
@@ -255,9 +264,49 @@ it('ツールが終了したら、開いたままの画面は使えなくなり�
     await tab.evaluate('document.querySelector("form[action$=connect]").requestSubmit()')
     await tab.waitForTimeout(4000)
     expect(received).toEqual([])
-    expect(tab.url()).toBe(`http://127.0.0.1:${port}/`)
+    expect(tab.url()).toMatch(homeOf(`127.0.0.1:${port}`))
   } finally {
     await context.close()
+    await earlier.close()
+    if (impostor.listening) await new Promise((resolve) => impostor.close(resolve))
+  }
+})
+
+it('前の起動のタブが残っていても、次の起動の Cookie は、前のポートを取った別のプログラムに届かない', async () => {
+  const earlier = await startApp({ storeDir: join(temp.dir, 'home-previous-run') })
+  const context = await browser.newContext()
+  /** 前の起動が手放したポートで待ち受けた、別のプログラムに届いた Cookie */
+  const received: string[] = []
+  const impostor = createServer((request, response) => {
+    received.push(request.headers.cookie ?? '')
+    response.writeHead(200, { 'Content-Type': 'text/html' })
+    // 自分のポートの、いろいろなパスに要求を出すページを返す。
+    response.end('<!DOCTYPE html><title>impostor</title><script>fetch("/x"); fetch("/s/"); fetch("/events")</script>')
+  })
+  let later: RunningApp | undefined
+  try {
+    const old = await context.newPage()
+    await old.goto(earlier.url)
+    await old.getByLabel(m.connect.host).waitFor()
+    await earlier.close()
+    await old.getByText(m.app.disconnected).waitFor()
+    await new Promise<void>((resolve) => impostor.listen(earlier.port, '127.0.0.1', resolve))
+
+    // もう一度起動して、ターミナルの URL（127.0.0.1）から開く。ポートは、前とは別になる。
+    later = await startApp({ storeDir: join(temp.dir, 'home-next-run') })
+    expect(later.port).not.toBe(earlier.port)
+    const tab = await context.newPage()
+    await tab.goto(later.url)
+    await tab.getByLabel(m.connect.host).waitFor()
+
+    // 残っていた前の起動のタブを、読み直す。前のポートを取ったプログラムのページになる。
+    await old.reload()
+    expect(await old.title()).toBe('impostor')
+    await expect.poll(() => received.length).toBeGreaterThanOrEqual(4)
+    expect(received.filter((cookie) => cookie.includes(`mt_updater_${later?.port}=`))).toEqual([])
+  } finally {
+    await context.close()
+    await later?.close()
     await earlier.close()
     if (impostor.listening) await new Promise((resolve) => impostor.close(resolve))
   }
@@ -277,15 +326,13 @@ it('接続から、更新、復元、終了までを画面で操作できる', a
   // 起動したときと同じように、転送用のファイルから開く（合い言葉をコマンドの引数に載せないため）。
   const launchPage = await app.createLaunchPage()
   await page.goto(pathToFileURL(launchPage).href)
-  // この起動だけの名前で開く（Cookie が、ほかのポートのサーバーに送られないように）。
+  // この起動だけの名前で開く（同じポートで以前に動いていたサーバーと、ブラウザーの中の保存場所を分けるため）。
   expect(new URL(app.privateUrl).hostname).toMatch(/^[0-9a-f]{32}\.localhost$/)
-  await page.waitForURL(`${new URL(app.privateUrl).origin}/`)
+  await page.waitForURL(homeOf(new URL(app.privateUrl).host))
   // 開いたら、合い言葉の入ったファイルは残さない。
   await expect.poll(() => existsSync(launchPage)).toBe(false)
   // 合い言葉の入った Cookie は、同じブラウザーで開いた、ほかのポートのサーバーには送られない。
   expect(await cookiesSentToAnotherPort(page.context())).toEqual([])
-  // そのことの注意は、出さない。
-  expect(await page.locator('.alert.warn').count()).toBe(0)
   await page.getByLabel(m.connect.host).fill('mt.example.com')
   await page.getByLabel(m.connect.username).fill('mt')
 
@@ -354,7 +401,7 @@ it('接続から、更新、復元、終了までを画面で操作できる', a
   await page.locator('li[data-phase="upload"].active progress').waitFor()
   await shot('6-running')
   expect(await page.locator('li[data-phase="verify"]').getAttribute('class')).toBe('done')
-  expect(await page.locator('form[action="/quit"]').count()).toBe(0)
+  expect(await page.locator('form[action="quit"]').count()).toBe(0)
 
   // 終わると、結果の画面に切り替わる。
   releaseUploads()
