@@ -116,6 +116,8 @@ export const m = {
     forgetLabel: 'サーバー側で入れ替えたことを確かめたので、前回承認した指紋を消す',
     forget: '指紋を消して、確認をやり直す',
     forgetRequired: '指紋を消すには、チェックを入れてください。',
+    changedSinceShown:
+      '確認する内容が、画面を開いた後で変わりました。表示し直した接続先と指紋を確かめてから、もう一度操作してください。',
     reasons: {
       DEPTH_ZERO_SELF_SIGNED_CERT: '自己署名の証明書です',
       SELF_SIGNED_CERT_IN_CHAIN: '証明書の発行元が、信頼されている認証局ではありません',
