@@ -530,12 +530,20 @@ async function whyNotWritable(session: Session, path: string, cause: unknown): P
  * basic-ftp は、データ接続の TLS が確立する前にアップロードを始めることがある。中身があれば
  * 確立まで送信が待たされるので問題ないが、空だと確立の途中で接続を閉じてしまい、サーバーが
  * TLS のエラーを返す。そこで、TLS が確立するまで「終わり」を伝えない。
+ *
+ * 確立を知らせるイベント（secureConnect）の中で「終わり」を伝えるのも早すぎる。その時点では
+ * 確立の最後のメッセージがまだ送り出されておらず、先に切断が届いて、サーバーが確立の途中で
+ * 切れたと見なすことがある（TLS 1.3 の ProFTPD で、数 % の割合で起きた）。イベントループを
+ * 1 周待ってから伝える。
  */
 function emptySource(client: Client): Readable {
+  let finished = false
   return new Readable({
     read() {
       const finish = (): void => {
-        this.push(null)
+        if (finished) return
+        finished = true
+        setImmediate(() => this.push(null))
       }
       const socket: unknown = client.ftp.dataSocket
       if (socket instanceof TLSSocket && !securedDataSockets.has(socket) && !socket.destroyed) {

@@ -234,4 +234,29 @@ export function remoteFsContract(open: () => Promise<ContractTarget>): void {
     await Promise.all(names.map((name) => fs.remove(`${root}/many/${name}`)))
     expect(await fs.list(`${root}/many`)).toEqual([])
   })
+
+  // FTPS では、空のファイルの転送は、データ接続の TLS が確立した直後に終わる。終わらせるのが
+  // 早すぎると、サーバーが数 % の割合でエラーを返す（Linux から ProFTPD につないだときに起きた）。
+  // 1 回では見つからないので、続けて何度も行う。
+  it('空のファイルを、続けて何度もアップロードできる', async () => {
+    const localPath = join(local, 'empty')
+    await writeFile(localPath, '')
+    await fs.mkdir(`${root}/empty`)
+
+    const failures: string[] = []
+    let next = 0
+    await Promise.all(
+      Array.from({ length: 4 }, async () => {
+        while (next < 120) {
+          const index = next++
+          await fs.upload(localPath, `${root}/empty/file-${index % 10}`).catch((error: unknown) => {
+            failures.push(String(error))
+          })
+        }
+      }),
+    )
+
+    expect(failures).toEqual([])
+    expect((await fs.list(`${root}/empty`)).map((entry) => entry.size)).toEqual(Array.from({ length: 10 }, () => 0))
+  })
 }
