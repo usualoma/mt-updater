@@ -2,7 +2,6 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { m } from '../src/app/messages.js'
-import { REFRESH_HEADER } from '../src/app/assets.js'
 import { createApp, PROBE_PATH } from '../src/app/server.js'
 import { Session } from '../src/app/session.js'
 import { Store } from '../src/app/store.js'
@@ -10,7 +9,7 @@ import { RemoteFsError } from '../src/core/remote-fs.js'
 import type { RemoteLayout } from '../src/core/remote-path.js'
 import { ConnectError } from '../src/remote/errors.js'
 import type { ConnectionConfig, SftpConfig } from '../src/remote/index.js'
-import { appClient, fileOf, TEST_HOST, textOf, type AppClient } from './support/app-client.js'
+import { appClient, fileOf, TEST_HOST, textOf, trustFieldsOf, type AppClient } from './support/app-client.js'
 import { checksumsOf, makeTempDir, makeZip, mtFiles, underDirectory, type FixtureFile } from './support/fixtures.js'
 import { install } from './support/install.js'
 import { MemoryRemoteFs } from './support/memory-remote-fs.js'
@@ -103,14 +102,6 @@ afterEach(async () => {
   await cleanup()
 })
 
-/** 承認画面のフォームが一緒に送る項目。ブラウザーと同じように、画面に出ている内容をそのまま送り返す。 */
-function trustFieldsOf(html: string): Record<string, string> {
-  const hidden = /<input type="hidden" name="(destination|fingerprint)" value="([^"]*)"\/?>/g
-  const fields: Record<string, string> = {}
-  for (const [, name, value] of html.matchAll(hidden)) fields[name as string] = value as string
-  return fields
-}
-
 /** 接続して、出てきた承認画面から指紋を承認する。 */
 async function connectAndApprove(): Promise<string> {
   const trust = await client.post('/connect', connectFields())
@@ -162,12 +153,49 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
     // 303 ではなく、自分のページから移る（転送用のファイルから開いても、Cookie が送られるように）。
     expect(response.status).toBe(200)
     const html = await response.text()
-    expect(html).toContain("location.replace('/')")
-    expect(html).toContain('<meta http-equiv="refresh" content="0;url=/"')
+    expect(visitor.home).toMatch(/^\/s\/[0-9a-f]{32}\/$/)
+    expect(html).toContain(`location.replace("${visitor.home}")`)
+    expect(html).toContain(`<meta http-equiv="refresh" content="0;url=${visitor.home}"`)
     expect(html).not.toContain(TOKEN)
     expect(response.headers.get('set-cookie')).toMatch(/HttpOnly/i)
     expect(response.headers.get('set-cookie')).toMatch(/SameSite=Strict/i)
     expect((await visitor.request('/')).status).toBe(200)
+  })
+
+  it('Cookie は、起動のたびに変わる経路にだけ結び付け、画面も操作も、その経路の下にだけ置く', async () => {
+    const visitor = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    const again = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    const name = `mt_updater_${TEST_HOST.split(':')[1]}`
+
+    const response = await visitor.open(TOKEN)
+    await again.open(TOKEN)
+
+    // Cookie はポートを区別しない。経路を限らないと、127.0.0.1 のほかのポートのサーバーにも送られる。
+    expect(response.headers.get('set-cookie')).toContain(`Path=${visitor.home};`)
+    expect(again.home).not.toBe(visitor.home)
+    // ブラウザーは、経路の外への要求には Cookie を付けない。
+    expect((await visitor.raw('/')).status).toBe(403)
+    expect((await visitor.raw(`${again.home}`)).status).toBe(403)
+    // 合い言葉を知っていても、経路の外には何も無い。
+    const cookie = { cookie: `${name}=${TOKEN}` }
+    expect((await visitor.raw('/', { headers: cookie })).status).toBe(404)
+    expect((await visitor.raw('/events', { headers: cookie })).status).toBe(404)
+    expect((await visitor.raw('/connect', { method: 'POST', headers: cookie })).status).toBe(404)
+    expect((await visitor.raw((visitor.home as string).replace(/\/$/, ''), { headers: cookie })).status).toBe(404)
+  })
+
+  it('画面のフォームの送信先とリンクは、相対パスで書く', async () => {
+    // `/` で始めると、Cookie の付かない、経路の外を指す。
+    await connectAndLocate()
+    await client.page()
+
+    for (const html of client.pages) {
+      expect(html).not.toMatch(/(?:action|formaction|href|src)="\//)
+    }
+    expect(client.pages.join('')).toContain('<form method="post" action="disconnect">')
+    expect(await readFile(new URL('../src/app/views.tsx', import.meta.url), 'utf8')).not.toMatch(
+      /(?:action|formaction|href)="\//,
+    )
   })
 
   it('同じ名前の Cookie をほかのページに置かれても、本人のブラウザーは断らない', async () => {
@@ -201,28 +229,13 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
     expect(response.headers.get('clear-site-data')).toBe('"cache"')
     const html = await response.text()
     expect(html).toContain('getRegistrations()')
-    expect(html).toContain(`fetch('/', { cache: 'reload', headers: { '${REFRESH_HEADER}': '1' } })`)
     // 片付けが終わる前に移ってしまわないよう、スクリプトが動かないときだけ自動で移る。
-    expect(html).toMatch(/<noscript><meta http-equiv="refresh" content="0;url=\/"\/?><\/noscript>/)
+    expect(html).toMatch(/<noscript><meta http-equiv="refresh" content="0;url=\/s\/[0-9a-f]{32}\/"\/?><\/noscript>/)
     // ほかの画面では、キャッシュを捨てさせない（毎回やると遅くなる）。
     expect((await visitor.request('/')).headers.get('clear-site-data')).toBeNull()
   })
 
-  it('キャッシュを捨てさせるための読み直しでは、画面を作らず、知らせも消費しない', async () => {
-    // 入力の誤りの知らせを、まだ画面に出していない状態にする。
-    await client.request('/connect', { method: 'POST', body: new URLSearchParams(connectFields({ host: '' })) })
-
-    const refresh = await client.request('/', { headers: { [REFRESH_HEADER]: '1' } })
-    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
-
-    expect(refresh.status).toBe(204)
-    expect(refresh.headers.get('cache-control')).toBe('no-store')
-    expect(await client.page()).toContain('role="alert"')
-    // 合い言葉が無ければ、ここでも断る。
-    expect((await stranger.request('/', { headers: { [REFRESH_HEADER]: '1' } })).status).toBe(403)
-  })
-
-  it('ほかのポートと区別されない名前で開かれた画面には、注意を出す', async () => {
+  it('この起動だけの名前でも、127.0.0.1 でも開ける', async () => {
     const privateHost = `${'a'.repeat(32)}.localhost:${TEST_HOST.split(':')[1]}`
     const app = createApp({ session, token: TOKEN, hosts: [TEST_HOST], privateHost })
     const shared = appClient(app)
@@ -230,11 +243,10 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
     await shared.open(TOKEN)
     await own.open(TOKEN)
 
-    // 127.0.0.1 の Cookie は、同じブラウザーで開いたほかのポートのサーバーにも送られる。
-    expect(await shared.page()).toContain(m.app.sharedAddress(TEST_HOST.split(':')[0] as string))
-    // この起動だけの名前で開いていれば、送られない。
-    expect(await own.page()).not.toContain('class="alert warn"')
+    expect((await shared.request('/')).status).toBe(200)
     expect((await own.request('/')).status).toBe(200)
+    // Cookie を経路に結び付けたので、127.0.0.1 で開いた画面にも、注意は要らない。
+    expect(await shared.page()).not.toContain('class="alert warn"')
   })
 
   it('ほかの名前（Host）でのアクセスは断る', async () => {
@@ -272,6 +284,14 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
 })
 
 describe('接続', () => {
+  it('パスワードを、ブラウザーに保存しないよう伝える', async () => {
+    const html = await client.page()
+
+    // 保存を止める指定は付けるが、ブラウザーが従うとは限らないので、言葉でも伝える。
+    expect(html).toMatch(/<input type="password" id="password" name="password" autocomplete="off"/)
+    expect(html).toContain(m.connect.browserSaveNote)
+  })
+
   it('初めてのサーバーでは、ホスト鍵の指紋を見せて承認を求める', async () => {
     const html = await client.post('/connect', connectFields())
 
@@ -592,7 +612,7 @@ describe('更新と復元', () => {
     const html = await client.post('/packages', { newPackage: await archiveOf('MT-9.9.8', oldFiles()) })
 
     expect(html).toContain(m.confirm.nothingToDo)
-    expect(html).not.toContain('action="/confirm/start"')
+    expect(html).not.toContain('action="confirm/start"')
     await client.post('/confirm/start')
     expect(session.job).toBeUndefined()
   })
@@ -680,31 +700,35 @@ describe('更新と復元', () => {
     expect(running).toContain(m.job.updateHeading)
     expect(running).toContain('data-running="true"')
     // 実行中は、切断や終了のボタンを出さない。
-    expect(running).not.toContain('action="/quit"')
+    expect(running).not.toContain('action="quit"')
 
     const events = await client.request('/events')
     expect(events.headers.get('content-type')).toContain('text/event-stream')
     const reader = (events.body as ReadableStream<Uint8Array>).getReader()
-    const first = new TextDecoder().decode((await reader.read()).value)
-    expect(first).toContain('event: progress')
-    expect(first).toContain('data-phase=\\"upload\\"')
+    /** その文字が現れるまで読む。 */
+    const readUntil = async (text: string): Promise<string> => {
+      let received = ''
+      while (!received.includes(text)) {
+        const { value, done } = await reader.read()
+        if (done) throw new Error(`「${text}」が届く前に、接続が閉じました:\n${received}`)
+        received += new TextDecoder().decode(value)
+      }
+      return received
+    }
+    // 送信の段階に入るまでの進み具合も届くので、その段階の表示が届くまで読む。
+    expect(await readUntil('data-phase=\\"upload\\"')).toContain('event: progress\ndata: ')
 
     // 実行中に別の操作はできない。
     expect(await client.post('/disconnect')).toContain(m.job.alreadyRunning)
 
     await client.post('/job/abort')
     release()
-    let rest = ''
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      rest += new TextDecoder().decode(value)
-    }
-    expect(rest).toContain('event: finished')
+    await readUntil('event: finished')
+    await reader.cancel()
 
     const aborted = await finished()
     expect(aborted).toContain(m.job.updateAborted)
-    expect(aborted).toContain('action="/job/retry"')
+    expect(aborted).toContain('action="job/retry"')
   })
 })
 
@@ -760,6 +784,53 @@ describe('mt-static の場所が分からないとき', () => {
     expect(textOf(confirm)).toContain(m.confirm.staticSources.user as string)
     // 入力した場所は、次回のために保存する。
     expect((await store.loadConfig()).profiles[0]?.staticDir).toBe(elsewhere.staticDir)
+  })
+})
+
+describe('開いている画面とのつながり', () => {
+  /** 最初に届く分だけを読んで、接続を閉じる。 */
+  const firstEvents = async (response: Response): Promise<string> => {
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader()
+    let received = ''
+    while (!received.includes('event: finished')) {
+      const { value, done } = await reader.read()
+      if (done) break
+      received += new TextDecoder().decode(value)
+    }
+    await reader.cancel()
+    return received
+  }
+
+  it('画面とつないだままにして、最初に、この起動を見分ける値を名乗る', async () => {
+    const html = await client.page()
+    const instance = html.match(/<html lang="ja" data-instance="([0-9a-f]{32})">/)?.[1]
+    expect(instance).toBeDefined()
+
+    // 処理を実行していなくても、閉じない（終了したときに切れることで、画面が終了を知る）。
+    const received = await firstEvents(await client.request('/events'))
+
+    expect(received.startsWith(`event: hello\ndata: {"instance":"${instance}"}`)).toBe(true)
+    expect(received).toContain('event: finished')
+  })
+
+  it('この起動を見分ける値は、起動のたびに違い、合い言葉が無ければ教えない', async () => {
+    const other = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+    await other.open(TOKEN)
+    const instanceOf = (html: string): string | undefined => html.match(/data-instance="([^"]+)"/)?.[1]
+
+    expect(instanceOf(await other.page())).not.toBe(instanceOf(await client.page()))
+    const refused = await stranger.request('/events')
+    expect(refused.status).toBe(403)
+    expect(await refused.text()).not.toContain('data-instance')
+  })
+
+  it('画面のスクリプトは、接続が切れたら入力を止め、つなぎ直さない', async () => {
+    const html = await client.page()
+
+    expect(html).toContain('source.onerror = retire;')
+    expect(html).toContain('if (retired || !verified) { event.preventDefault(); return; }')
+    expect(html).toContain(JSON.stringify(m.app.disconnected))
   })
 })
 

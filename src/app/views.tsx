@@ -3,7 +3,7 @@ import type { UpdateWarning } from '../core/prepare-update.js'
 import { remoteDirname } from '../core/remote-path.js'
 import { restoreBlockerOf } from '../core/restore-update.js'
 import type { RunRecord } from '../core/run-record.js'
-import { clientScript, enterScript, styles } from './assets.js'
+import { clientScript, enterScriptOf, styles } from './assets.js'
 import { m } from './messages.js'
 import {
   shownTrustOf,
@@ -23,21 +23,26 @@ const destinationLabel = (destination: Destination): string => profileIdOf(desti
 const dateLabel = (iso: string): string =>
   new Date(iso).toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })
 
+/*
+ * フォームの送信先とリンクは、相対パスで書く（`action="connect"`）。画面は、起動のたびに変わる
+ * 経路（`/s/<乱数>/`）で表示するので、`/` で始めると、その経路の外（Cookie が付かない場所）を指す。
+ */
+
 interface PageProps {
   nonce: string
+  /** この起動を見分ける値（画面のスクリプトが、つないだ相手を確かめるのに使う） */
+  instance: string
   /** 手順の何番目か（0 始まり）。手順の外の画面では undefined。 */
   stepIndex?: number | undefined
   destination?: Destination | undefined
   /** 切断・終了のボタンを出すか（処理の実行中は出さない） */
   controls?: boolean
-  /** ほかのポートと区別されない名前（`127.0.0.1` など）で開かれているときの、その名前 */
-  sharedName?: string | undefined
   error?: string | undefined
   children?: Child
 }
 
-export const Page: FC<PageProps> = ({ nonce, stepIndex, destination, controls = true, sharedName, error, children }) => (
-  <html lang="ja">
+export const Page: FC<PageProps> = ({ nonce, instance, stepIndex, destination, controls = true, error, children }) => (
+  <html lang="ja" data-instance={instance}>
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -49,19 +54,18 @@ export const Page: FC<PageProps> = ({ nonce, stepIndex, destination, controls = 
         <h1>{m.app.title}</h1>
         {destination && <span class="where">{m.app.connectedTo(destinationLabel(destination))}</span>}
         {controls && destination && (
-          <form method="post" action="/disconnect">
+          <form method="post" action="disconnect">
             <button class="small">{m.app.disconnect}</button>
           </form>
         )}
         {controls && (
-          <form method="post" action="/quit">
+          <form method="post" action="quit">
             <button class="small">{m.app.quit}</button>
           </form>
         )}
       </header>
       <main>
         <p class="notice">{m.app.unofficial}</p>
-        {sharedName && <div class="alert warn">{m.app.sharedAddress(sharedName)}</div>}
         {stepIndex !== undefined && (
           <ol class="steps">
             {m.steps.map((label, index) => (
@@ -110,27 +114,26 @@ export const MessagePage: FC<{ nonce: string; heading: string; detail?: string }
 )
 
 /**
- * 合い言葉を受け取った直後に出す画面。すぐに、合い言葉の無い URL（`/`）に移る。
+ * 合い言葉を受け取った直後に出す画面。すぐに、合い言葉の無い URL（`home`）に移る。
  * 履歴を置き換えて移るので、合い言葉の入った URL は「戻る」でも現れない。
  *
- * 移る前に、同じポートで以前に動いていたサーバーがブラウザーに残したものを片付ける。
- * Service Worker の登録が残っていると、この先の要求がすべてそこを通る。`/` の応答がキャッシュに
- * 残っていると、このサーバーに問い合わせずに、以前のページが表示される。
+ * 移る前に、同じポートで以前に動いていたサーバーがブラウザーに残した Service Worker の登録を外す。
+ * 残っていると、この先の要求がすべてそこを通る。
  */
-export const EnterPage: FC<{ nonce: string }> = ({ nonce }) => (
+export const EnterPage: FC<{ nonce: string; home: string }> = ({ nonce, home }) => (
   <html lang="ja">
     <head>
       <meta charset="utf-8" />
-      <script nonce={nonce} dangerouslySetInnerHTML={{ __html: enterScript }} />
+      <script nonce={nonce} dangerouslySetInnerHTML={{ __html: enterScriptOf(home) }} />
       {/* スクリプトが動かないブラウザーでも移れるようにする。 */}
       <noscript>
-        <meta http-equiv="refresh" content="0;url=/" />
+        <meta http-equiv="refresh" content={`0;url=${home}`} />
       </noscript>
       <title>{m.app.title}</title>
     </head>
     <body>
       <p>
-        <a href="/">{m.app.launchLink}</a>
+        <a href={home}>{m.app.launchLink}</a>
       </p>
     </body>
   </html>
@@ -161,7 +164,7 @@ export const ConnectView: FC<{ draft: Partial<Profile> | undefined; profiles: Pr
                     )}
                   </td>
                   <td>
-                    <form method="get" action="/">
+                    <form method="get" action="./">
                       <input type="hidden" name="profile" value={String(index)} />
                       <button class="small">{text.savedUse}</button>
                     </form>
@@ -175,7 +178,7 @@ export const ConnectView: FC<{ draft: Partial<Profile> | undefined; profiles: Pr
       <section class="panel">
         <h2>{text.heading}</h2>
         <p class="lead">{text.lead}</p>
-        <form method="post" action="/connect" autocomplete="off">
+        <form method="post" action="connect" autocomplete="off">
           <div class="field">
             <span class="label">{text.protocol}</span>
             <div class="choices">
@@ -263,6 +266,8 @@ export const ConnectView: FC<{ draft: Partial<Profile> | undefined; profiles: Pr
             </div>
           </details>
           <p class="help">{text.secretsNote}</p>
+          {/* 保存を止める指定（autocomplete="off"）は、ブラウザーが従うとは限らない。 */}
+          <p class="help">{text.browserSaveNote}</p>
           <div class="actions">
             <button class="primary" data-busy={text.submitBusy}>
               {text.submit}
@@ -313,7 +318,7 @@ export const TrustView: FC<{ pending: PendingTrust }> = ({ pending }) => {
             <code class="fingerprint">{pending.fingerprint}</code>
           </dd>
         </dl>
-        <form method="post" action="/trust/forget">
+        <form method="post" action="trust/forget">
           <ShownTrustFields pending={pending} />
           <label class="check">
             <input type="checkbox" name="confirmed" value="1" />
@@ -323,7 +328,7 @@ export const TrustView: FC<{ pending: PendingTrust }> = ({ pending }) => {
             <button class="danger" data-busy={text.approveBusy}>
               {text.forget}
             </button>
-            <button class="primary" formaction="/trust/cancel">
+            <button class="primary" formaction="trust/cancel">
               {text.cancel}
             </button>
           </div>
@@ -360,13 +365,13 @@ export const TrustView: FC<{ pending: PendingTrust }> = ({ pending }) => {
       </dl>
       <p class="help">{isHostKey ? text.hostKeyHow : text.certificateHow}</p>
       <p class="help">{text.savedNote}</p>
-      <form method="post" action="/trust/approve">
+      <form method="post" action="trust/approve">
         <ShownTrustFields pending={pending} />
         <div class="actions">
           <button class="primary" data-busy={text.approveBusy}>
             {text.approve}
           </button>
-          <button formaction="/trust/cancel">{text.cancel}</button>
+          <button formaction="trust/cancel">{text.cancel}</button>
         </div>
       </form>
     </section>
@@ -389,7 +394,7 @@ export const LocationView: FC<{ browse: Browse }> = ({ browse }) => {
         </dd>
       </dl>
       {browse.looksLikeMt && <div class="alert ok">{text.looksLikeMt}</div>}
-      <form method="post" action="/location/choose">
+      <form method="post" action="location/choose">
         <input type="hidden" name="path" value={browse.path} />
         <div class="actions">
           <button class={browse.looksLikeMt ? 'primary' : ''} data-busy={text.chooseBusy}>
@@ -400,7 +405,7 @@ export const LocationView: FC<{ browse: Browse }> = ({ browse }) => {
       <ul class="dirs">
         {parent !== browse.path && (
           <li>
-            <form method="post" action="/location/browse">
+            <form method="post" action="location/browse">
               <input type="hidden" name="path" value={parent} />
               <button>↑ {text.parent}</button>
             </form>
@@ -408,7 +413,7 @@ export const LocationView: FC<{ browse: Browse }> = ({ browse }) => {
         )}
         {browse.directories.map((name) => (
           <li>
-            <form method="post" action="/location/browse">
+            <form method="post" action="location/browse">
               <input type="hidden" name="path" value={`${browse.path === '/' ? '' : browse.path}/${name}`} />
               <button class="mono">{name}/</button>
             </form>
@@ -416,7 +421,7 @@ export const LocationView: FC<{ browse: Browse }> = ({ browse }) => {
         ))}
       </ul>
       {browse.directories.length === 0 && <p class="note">{text.empty}</p>}
-      <form method="post" action="/location/browse">
+      <form method="post" action="location/browse">
         <div class="field">
           <label for="path">{text.pathLabel}</label>
           <div class="inline">
@@ -452,14 +457,14 @@ export const PackageView: FC<PackageViewProps> = (props) => {
           <dt>{text.mtDir}</dt>
           <dd>
             <code>{location.mtDir}</code>{' '}
-            <form method="post" action="/location/change" class="inline-form">
+            <form method="post" action="location/change" class="inline-form">
               <button class="link">{text.changeLocation}</button>
             </form>
           </dd>
           <dt>{text.installed}</dt>
           <dd id="installed-version">{location.version ?? text.versionUnknown}</dd>
         </dl>
-        <form method="post" action="/packages" enctype="multipart/form-data">
+        <form method="post" action="packages" enctype="multipart/form-data">
           <div class="field">
             <label for="newPackage">{text.newPackage}</label>
             <input type="file" id="newPackage" name="newPackage" accept=".zip,.gz,.tgz" required={!newPackage} />
@@ -540,7 +545,7 @@ const RunRow: FC<{ run: StoredRun }> = ({ run }) => {
         {blocker ? (
           <span class="note">{m.packages.notRestorable[blocker]}</span>
         ) : (
-          <form method="post" action="/restore/request">
+          <form method="post" action="restore/request">
             <input type="hidden" name="run" value={run.id} />
             <button class="small">{m.packages.restore}</button>
           </form>
@@ -616,14 +621,14 @@ export const ConfirmView: FC<{ session: Session }> = ({ session }) => {
       {session.nothingToDo ? (
         <>
           <div class="alert ok">{text.nothingToDo}</div>
-          <form method="post" action="/confirm/back">
+          <form method="post" action="confirm/back">
             <div class="actions">
               <button>{text.back}</button>
             </div>
           </form>
         </>
       ) : (
-        <form method="post" action="/confirm/start">
+        <form method="post" action="confirm/start">
           {session.resumeRun && <div class="alert ok">{text.resumeNote}</div>}
           {prepared.warnings.length > 0 && (
             <>
@@ -647,7 +652,7 @@ export const ConfirmView: FC<{ session: Session }> = ({ session }) => {
             <button class="primary" data-busy={text.startBusy}>
               {text.start}
             </button>
-            <button formaction="/confirm/back" formnovalidate>
+            <button formaction="confirm/back" formnovalidate>
               {text.back}
             </button>
           </div>
@@ -730,7 +735,7 @@ const PathList: FC<{ label: string; note?: string; files: string[] }> = ({ label
   )
 
 const CloseForm: FC = () => (
-  <form method="post" action="/job/close">
+  <form method="post" action="job/close">
     <button>{m.job.close}</button>
   </form>
 )
@@ -748,7 +753,7 @@ export const JobView: FC<{ job: Job }> = ({ job }) => {
           <JobProgress snapshot={job} />
         </div>
         <div class="actions">
-          <form method="post" action="/job/abort">
+          <form method="post" action="job/abort">
             <button class="danger" data-busy={text.aborting} disabled={job.aborting}>
               {job.aborting ? text.aborting : text.abort}
             </button>
@@ -779,7 +784,7 @@ export const JobView: FC<{ job: Job }> = ({ job }) => {
         <p>{isUpdate ? text.failedNote : text.restoreFailedNote}</p>
         <Warnings snapshot={job} />
         <div class="actions">
-          <form method="post" action="/job/retry">
+          <form method="post" action="job/retry">
             <button class="primary" data-busy={text.retryBusy}>
               {text.retry}
             </button>
@@ -827,7 +832,7 @@ export const JobView: FC<{ job: Job }> = ({ job }) => {
           <p class="help">{text.backupLocation(job.runDir)}</p>
           <div class="actions">
             {result?.restorable && (
-              <form method="post" action="/restore/request">
+              <form method="post" action="restore/request">
                 <input type="hidden" name="run" value={job.runId} />
                 <button>{text.restore}</button>
               </form>
@@ -891,12 +896,12 @@ export const RestoreView: FC<{ run: StoredRun }> = ({ run }) => {
         <li>{text.conditionNote}</li>
         <li>{text.databaseNote}</li>
       </ul>
-      <form method="post" action="/restore/start">
+      <form method="post" action="restore/start">
         <div class="actions">
           <button class="primary" data-busy={text.startBusy}>
             {text.start}
           </button>
-          <button formaction="/restore/cancel">{text.cancel}</button>
+          <button formaction="restore/cancel">{text.cancel}</button>
         </div>
       </form>
     </section>

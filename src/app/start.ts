@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import type { AddressInfo, ListenOptions } from 'node:net'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { createAdaptorServer } from '@hono/node-server'
 import type { Hono } from 'hono'
 import { m } from './messages.js'
@@ -28,11 +28,10 @@ export interface RunningApp {
   /**
    * この起動だけの名前（`<乱数>.localhost`）で画面を開く URL（合い言葉を含む）。
    *
-   * Cookie はポートを区別しないので、`127.0.0.1` で開くと、同じブラウザーで開いた
-   * `127.0.0.1` のほかのポートのサーバーにも、合い言葉の入った Cookie が送られる。
-   * 名前は区別するので、ほかの誰も知らない名前で開けば、ほかのサーバーには送られない。
-   * 起動のたびに名前が変わるので、同じポートで以前に動いていたサーバーが、ブラウザーに
-   * 残したもの（Service Worker など）を引き継ぐこともない。
+   * `127.0.0.1:<ポート>` で開くと、同じポートで以前に動いていたサーバーと、ブラウザーの中の
+   * 保存場所を共有する。起動のたびに名前が変わるので、以前のサーバーがブラウザーに残したもの
+   * （Service Worker など）を引き継がない。Cookie も、この名前だけに結び付く（どちらの URL で
+   * 開いても、Cookie は起動のたびに変わる経路に限るので、ほかのポートのサーバーには送られない）。
    *
    * この名前がどこに届くかは、ブラウザーが決める。自分でこのコンピューターに向けると
    * 分かっているブラウザーでだけ使うよう、転送用のファイルが確かめる（`launchPageOf`）。
@@ -183,8 +182,9 @@ export interface LaunchTargets {
  * そのほかのブラウザーと、スクリプトが動かないブラウザーでは、すぐに `fallback` に移る。
  *
  * `preferred` を使えるはずのブラウザーで `probe` を読み込めなかったときは、勝手に `fallback` には
- * 移らない（確かめを遅らせたり失敗させたりするだけで、Cookie がポートを区別しない開き方に
- * 落とせてしまうため）。開けなかったことを知らせて、どうするかを選んでもらう。
+ * 移らない（確かめを遅らせたり失敗させたりするだけで、同じポートで以前に動いていたサーバーと
+ * ブラウザーの中の保存場所を共有する開き方に、落とせてしまうため）。開けなかったことを知らせて、
+ * どうするかを選んでもらう。
  */
 export function launchPageOf(targets: LaunchTargets): string {
   const attribute = (value: string): string =>
@@ -207,7 +207,6 @@ export function launchPageOf(targets: LaunchTargets): string {
     `<p>${m.app.launchFailed}</p>`,
     `<p><button type="button" id="retry">${m.app.launchRetry}</button></p>`,
     `<p><a href="${fallback}">${m.app.launchFallback}</a></p>`,
-    `<p>${m.app.launchFallbackNote}</p>`,
     '</div>',
     '<script>',
     '(function () {',
@@ -255,18 +254,30 @@ export function launchPageOf(targets: LaunchTargets): string {
  * 引数はほかの利用者からも見えるので、合い言葉を含む URL をここに渡してはいけない。
  */
 export function openInBrowser(path: string): void {
-  const [command, args] =
-    process.platform === 'darwin'
-      ? ['open', [path]]
-      : process.platform === 'win32'
-        ? // cmd の `start` は、パスに `&` などがあると別のコマンドとして解釈してしまうので使わない。
-          ['explorer.exe', [path]]
-        : ['xdg-open', [path]]
+  const [command, args] = openCommandOf(path)
   try {
-    const child = spawn(command as string, args as string[], { stdio: 'ignore', detached: true })
+    const child = spawn(command, args, { stdio: 'ignore', detached: true })
     child.on('error', () => undefined)
     child.unref()
   } catch {
     // 何もしない
   }
+}
+
+/**
+ * 手元のファイルを既定のブラウザーで開くための、コマンドと引数。
+ */
+export function openCommandOf(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): [command: string, args: string[]] {
+  if (platform === 'darwin') return ['open', [path]]
+  if (platform !== 'win32') return ['xdg-open', [path]]
+  // cmd の `start` は、パスに `&` などがあると別のコマンドとして解釈してしまうので使わない。
+  //
+  // 名前だけで起動すると、Windows では、コマンドを実行したディレクトリにある同じ名前の
+  // ファイルが先に見つかることがある。Windows のディレクトリにあるものを、場所を付けて指定する。
+  const root = env.SystemRoot || env.SYSTEMROOT || env.windir || 'C:\\Windows'
+  return [win32.join(root, 'explorer.exe'), [path]]
 }

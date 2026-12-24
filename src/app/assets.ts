@@ -1,3 +1,5 @@
+import { m } from './messages.js'
+
 /**
  * 画面に埋め込むスタイルとスクリプト。配布物を 1 ファイルにまとめるので、文字列として持つ。
  */
@@ -143,41 +145,45 @@ form:not(:has(#auth-key:checked)) .needs-key,
 form:has(#protocol-ftps:checked) .needs-key { display: none; }
 `
 
-/** 画面を作らずに、`/` のキャッシュだけを捨てさせる要求に付けるヘッダー */
-export const REFRESH_HEADER = 'x-mt-updater-refresh'
-
 /** 片付けが終わらなくても、この時間で先へ進む */
 const ENTER_TIMEOUT_MS = 3000
 
 /**
- * 合い言葉を受け取った直後の画面で動かすスクリプト。片付けてから `/` に移る。
- * - 登録されている Service Worker を外す（このツールは登録しない。あれば、以前のサーバーのもの）。
- * - `/` をキャッシュを使わずに読み直させて、残っている以前の応答を捨てさせる。
+ * 合い言葉を受け取った直後の画面で動かすスクリプト。片付けてから、画面の URL（`home`）に移る。
+ * 登録されている Service Worker を外す（このツールは登録しない。あれば、以前のサーバーのもの）。
  */
-export const enterScript = `
+export const enterScriptOf = (home: string): string => `
 (function () {
   var moved = false;
-  function go() { if (!moved) { moved = true; location.replace('/'); } }
+  function go() { if (!moved) { moved = true; location.replace(${JSON.stringify(home)}); } }
   setTimeout(go, ${ENTER_TIMEOUT_MS});
   var workers = navigator.serviceWorker;
   var unregistered = !workers ? Promise.resolve() : workers.getRegistrations().then(function (registrations) {
     return Promise.all(registrations.map(function (registration) { return registration.unregister(); }));
   });
-  unregistered.catch(function () {}).then(function () {
-    return fetch('/', { cache: 'reload', headers: { '${REFRESH_HEADER}': '1' } });
-  }).catch(function () {}).then(go);
+  unregistered.catch(function () {}).then(go);
 })();
 `
+
+/** つないだ相手が名乗るのを待つ時間 */
+const HELLO_TIMEOUT_MS = 10_000
 
 /**
  * ブラウザーで動かすスクリプト。
  * - フォームを送ったら、ボタンを押せなくして「処理中」を出す。
+ * - サーバーとつないだままにして、接続が切れたら、画面を使えなくする（ツールが終了した後に、
+ *   同じポートで待ち受けた別のプログラムへ、入力を送ってしまわないように）。つなぎ直しはしない。
  * - 実行中の処理があれば、進み具合を受け取って表示を差し替える。終わったら画面を読み直す。
  */
 export const clientScript = `
 (function () {
+  var retired = false;
+  var leaving = false;
+  // つないだ相手を確かめ終わっているか。読み込んだ直後は、この画面を返したプロセスが相手。
+  var verified = true;
   document.addEventListener('submit', function (event) {
     var form = event.target;
+    if (retired || !verified) { event.preventDefault(); return; }
     if (!(form instanceof HTMLFormElement) || form.classList.contains('is-busy')) return;
     form.classList.add('is-busy');
     // 送信が始まってから無効にする（先に無効にすると、押したボタンの値が送られない）。
@@ -188,23 +194,70 @@ export const clientScript = `
       });
     }, 0);
   });
-  // ブラウザーの「戻る」で表示し直したときに、押せないままにしない。
-  window.addEventListener('pageshow', function (event) {
-    if (!event.persisted) return;
-    document.querySelectorAll('form.is-busy').forEach(function (form) { form.classList.remove('is-busy'); });
-    document.querySelectorAll('button:disabled').forEach(function (button) { button.disabled = false; });
-  });
 
+  var instance = document.documentElement.dataset.instance;
   var progress = document.getElementById('job-progress');
-  if (progress && progress.dataset.running === 'true') {
-    var source = new EventSource('/events');
+  var running = progress && progress.dataset.running === 'true';
+  var source;
+  var helloTimer;
+
+  function retire() {
+    clearTimeout(helloTimer);
+    if (source) source.close();
+    if (retired || leaving) return;
+    retired = true;
+    document.querySelectorAll('input[type="password"]').forEach(function (input) { input.value = ''; });
+    document.querySelectorAll('button, input, select, textarea').forEach(function (control) { control.disabled = true; });
+    var notice = document.createElement('div');
+    notice.className = 'alert error';
+    notice.setAttribute('role', 'alert');
+    notice.id = 'disconnected';
+    notice.textContent = ${JSON.stringify(m.app.disconnected)};
+    var main = document.querySelector('main');
+    main.insertBefore(notice, main.firstChild);
+    scrollTo(0, 0);
+  }
+
+  function watch() {
+    var greeted = false;
+    source = new EventSource('events');
+    // つないだ相手が、この画面を返したプロセスであることを確かめる。
+    helloTimer = setTimeout(function () { if (!greeted) retire(); }, ${HELLO_TIMEOUT_MS});
+    source.addEventListener('hello', function (event) {
+      if (JSON.parse(event.data).instance === instance) greeted = verified = true;
+      else retire();
+    });
     source.addEventListener('progress', function (event) {
-      progress.innerHTML = JSON.parse(event.data).html;
+      if (greeted && running) progress.innerHTML = JSON.parse(event.data).html;
     });
     source.addEventListener('finished', function () {
+      if (!greeted || !running) return;
+      leaving = true;
       source.close();
       location.reload();
     });
+    // 切れたら、つなぎ直さない（つなぎ直した先が、同じプロセスとは限らない）。
+    source.onerror = retire;
   }
+
+  // ほかのページへ移るときに切れるのは、ツールの終了ではない。
+  window.addEventListener('pagehide', function () {
+    leaving = true;
+    clearTimeout(helloTimer);
+    if (source) source.close();
+  });
+  window.addEventListener('pageshow', function (event) {
+    if (!event.persisted) return;
+    // ブラウザーの「戻る」で表示し直したときに、押せないままにしない。つなぎ直して、相手を確かめる
+    // （表示し直すまでの間に、ツールが終了しているかもしれない）。確かめ終わるまでは、送らない。
+    leaving = false;
+    if (retired) return;
+    verified = false;
+    document.querySelectorAll('form.is-busy').forEach(function (form) { form.classList.remove('is-busy'); });
+    document.querySelectorAll('button:disabled').forEach(function (button) { button.disabled = false; });
+    watch();
+  });
+
+  watch();
 })();
 `

@@ -84,11 +84,16 @@ try {
   check(first.status === 200, `合い言葉つきの URL が ${first.status} を返しました`)
   const cookie = first.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ')
   const origin = new URL(url).origin
-  const page = await fetch(`${origin}/`, { headers: { cookie } })
+  // 画面は、起動のたびに変わる経路で開く。入り口の画面が、そこへ移る。
+  const home = (await first.text()).match(/location\.replace\("(\/s\/[0-9a-f]{32}\/)"\)/)?.[1]
+  check(home !== undefined, '入り口の画面に、移る先がありません')
+  const page = await fetch(`${origin}${home}`, { headers: { cookie } })
   const html = await page.text()
   check(page.status === 200 && html.includes('<form') && html.includes('SFTP'), `接続の画面が返りません（${page.status}）`)
-  const refused = await fetch(`${origin}/`)
-  check(refused.status === 403, `合い言葉なしで ${refused.status} が返りました`)
+  for (const path of ['/', home]) {
+    const refused = await fetch(`${origin}${path}`)
+    check(refused.status === 403, `合い言葉なしの ${path} に ${refused.status} が返りました`)
+  }
 
   console.log(`起動: ${pkg.name} ${version} が、配布物だけで動きました`)
 } finally {

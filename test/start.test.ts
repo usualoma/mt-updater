@@ -5,7 +5,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { m } from '../src/app/messages.js'
-import { launchPageOf, startApp, type RunningApp } from '../src/app/start.js'
+import { launchPageOf, openCommandOf, startApp, type RunningApp } from '../src/app/start.js'
 import { makeTempDir } from './support/fixtures.js'
 
 /**
@@ -212,5 +212,23 @@ describe('転送用の HTML', () => {
     // 書いたもの以外に、タグが増えていない。
     expect(html.match(/<\/script>/g)).toHaveLength(1)
     expect(html).not.toContain('<x>')
+  })
+})
+
+describe('ブラウザーを開くコマンド', () => {
+  const path = '/home/me/.mt-updater/tmp/1-abc/open.html'
+
+  it('合い言葉の無い、ファイルの場所だけを渡す', () => {
+    expect(openCommandOf(path, 'darwin', {})).toEqual(['open', [path]])
+    expect(openCommandOf(path, 'linux', {})).toEqual(['xdg-open', [path]])
+  })
+
+  it('Windows では、Windows のディレクトリにある explorer.exe を、場所を付けて起動する', () => {
+    const file = 'C:\\Users\\me\\.mt-updater\\tmp\\1-abc\\open.html'
+
+    // 名前だけで起動すると、コマンドを実行したディレクトリにある同じ名前のファイルが動きうる。
+    expect(openCommandOf(file, 'win32', { SystemRoot: 'D:\\WINNT' })).toEqual(['D:\\WINNT\\explorer.exe', [file]])
+    expect(openCommandOf(file, 'win32', { windir: 'C:\\Windows' })).toEqual(['C:\\Windows\\explorer.exe', [file]])
+    expect(openCommandOf(file, 'win32', {})).toEqual(['C:\\Windows\\explorer.exe', [file]])
   })
 })

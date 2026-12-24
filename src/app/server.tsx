@@ -8,7 +8,6 @@ import { bodyLimit } from 'hono/body-limit'
 import { setCookie } from 'hono/cookie'
 import type { Child } from 'hono/jsx'
 import { streamSSE } from 'hono/streaming'
-import { REFRESH_HEADER } from './assets.js'
 import { m } from './messages.js'
 import { Session, SessionError, type ConnectInput, type PackageInput, type ShownTrust, type Step } from './session.js'
 import {
@@ -37,11 +36,7 @@ export interface AppOptions {
    * Cookie は、開かれた名前だけに結び付く（Domain を付けない）。
    */
   hosts: string[]
-  /**
-   * この起動だけの名前（`<乱数>.localhost:12345`）。これも受け付ける。
-   * `hosts` の名前で開かれた画面には、ほかのポートのページを開かないようにという注意を出す
-   * （Cookie がポートを区別しないことを、使う人が気付かないままにしない）。
-   */
+  /** この起動だけの名前（`<乱数>.localhost:12345`）。これも受け付ける。 */
   privateHost?: string
   /** 合い言葉つきの URL が開かれたときに呼ばれる。 */
   onOpened?: () => void
@@ -77,6 +72,19 @@ export function createApp(options: AppOptions): Hono<Env> {
   const origins = new Set([...hosts].map((host) => `http://${host}`))
   // ポートごとに名前を変える（Cookie はポートを区別しないので、同時に動かした別の起動と混ざらないように）。
   const cookieName = `mt_updater_${options.hosts[0]?.split(':')[1] ?? '0'}`
+  // この起動を見分ける値。合い言葉を持つ画面にだけ教える（画面が、つないだ相手を確かめるのに使う）。
+  const instance = randomBytes(16).toString('hex')
+  // 画面と操作は、起動のたびに変わる経路の下に置き、Cookie もその経路にだけ結び付ける。
+  //
+  // Cookie はポートを区別しない。経路を限らないと、同じ名前（127.0.0.1 など）のほかのポートで動く
+  // サーバーへの要求にも、合い言葉が付く（このツールの前の起動が手放したポートを、ほかの利用者が
+  // 取った場合も含む）。ほかのサーバーはこの経路を知らないので、自分あての要求に Cookie を
+  // 付けさせられない。経路は合い言葉ではない（アドレス欄と履歴に残る）。知っていても、Cookie が
+  // 無ければ操作できない。
+  const base = `/s/${randomBytes(16).toString('hex')}`
+  /** 画面の URL。どの画面もここで表示し、フォームの送信先は、ここからの相対パスで書く（`views.tsx`）。 */
+  const home = `${base}/`
+  const at = (path: string): string => base + path
   const app = new Hono<Env>()
 
   const render = async (c: Context<Env>, node: Child, status: 200 | 403 | 404 = 200): Promise<Response> =>
@@ -113,9 +121,10 @@ export function createApp(options: AppOptions): Hono<Env> {
 
     if (c.req.method === 'GET' && c.req.path === '/' && c.req.query('token') !== undefined) {
       if (!sameToken(c.req.query('token'), token)) return forbidden()
-      setCookie(c, cookieName, token, { httpOnly: true, sameSite: 'Strict', path: '/' })
+      setCookie(c, cookieName, token, { httpOnly: true, sameSite: 'Strict', path: home })
       // 同じポートで以前に動いていたサーバーの応答が、ブラウザーのキャッシュに残っていても使わせない
       // （`127.0.0.1:<ポート>` は、ポートが同じなら、ほかのサーバーと同じ保存場所になる）。
+      // 画面の URL は起動のたびに変わるので、以前のサーバーの応答が、その URL で残っていることはない。
       c.header('Clear-Site-Data', '"cache"')
       options.onOpened?.()
       // 合い言葉を、アドレス欄と履歴に残さないよう、合い言葉の無い URL に移す。
@@ -123,7 +132,7 @@ export function createApp(options: AppOptions): Hono<Env> {
       // 303 では移さない。起動のときは手元の転送用のファイルからここに来るので、ブラウザーは
       // 「ほかのサイトから始まった移動」として扱い、303 の先にも SameSite=Strict の Cookie を
       // 送らない。この画面（自分のサイト）から移れば、Cookie が送られる。
-      return render(c, <EnterPage nonce={c.get('nonce')} />)
+      return render(c, <EnterPage nonce={c.get('nonce')} home={home} />)
     }
     if (!cookieValues(c.req.header('cookie'), cookieName).some((value) => sameToken(value, token))) return forbidden()
 
@@ -137,22 +146,18 @@ export function createApp(options: AppOptions): Hono<Env> {
     return next()
   })
 
-  app.get('/', async (c) => {
-    // 入り口の画面が、キャッシュに残った以前の `/` を捨てさせるために読みに来る（`EnterPage`）。
-    if (c.req.header(REFRESH_HEADER) !== undefined) return c.body(null, 204)
-
+  app.get(home, async (c) => {
     const nonce = c.get('nonce')
     const error = session.takeError()
-    const host = (c.req.header('host') ?? '').toLowerCase()
     const page = (children: Child, stepIndex = STEP_INDEX[session.step]): Promise<Response> =>
       render(
         c,
         <Page
           nonce={nonce}
+          instance={instance}
           stepIndex={stepIndex}
           destination={session.destination}
           controls={session.job?.status !== 'running'}
-          sharedName={host === privateHost ? undefined : host.replace(/:\d+$/, '')}
           error={error}
         >
           {children}
@@ -207,7 +212,7 @@ export function createApp(options: AppOptions): Hono<Env> {
         session.error =
           error instanceof SessionError ? error.message : m.app.unexpected(error instanceof Error ? error.message : String(error))
       }
-      return c.redirect('/', 303)
+      return c.redirect(home, 303)
     }
 
   const fieldsOf = async (c: Context<Env>): Promise<Record<string, string>> => {
@@ -219,7 +224,7 @@ export function createApp(options: AppOptions): Hono<Env> {
   }
 
   app.post(
-    '/connect',
+    at('/connect'),
     action(async (c) => {
       const fields = await fieldsOf(c)
       const input: ConnectInput = {
@@ -242,28 +247,28 @@ export function createApp(options: AppOptions): Hono<Env> {
     destination: fields.destination ?? '',
     fingerprint: fields.fingerprint ?? '',
   })
-  app.post('/trust/approve', action(async (c) => session.approveTrust(shownTrustIn(await fieldsOf(c)))))
+  app.post(at('/trust/approve'), action(async (c) => session.approveTrust(shownTrustIn(await fieldsOf(c)))))
   app.post(
-    '/trust/forget',
+    at('/trust/forget'),
     action(async (c) => {
       const fields = await fieldsOf(c)
       await session.forgetTrust(fields.confirmed === '1', shownTrustIn(fields))
     }),
   )
-  app.post('/trust/cancel', action(() => session.cancelTrust()))
-  app.post('/disconnect', action(() => session.disconnect()))
+  app.post(at('/trust/cancel'), action(() => session.cancelTrust()))
+  app.post(at('/disconnect'), action(() => session.disconnect()))
 
-  app.post('/location/browse', action(async (c) => session.browseTo((await fieldsOf(c)).path || '/')))
-  app.post('/location/choose', action(async (c) => session.chooseLocation((await fieldsOf(c)).path || '/')))
-  app.post('/location/change', action(() => session.changeLocation()))
+  app.post(at('/location/browse'), action(async (c) => session.browseTo((await fieldsOf(c)).path || '/')))
+  app.post(at('/location/choose'), action(async (c) => session.chooseLocation((await fieldsOf(c)).path || '/')))
+  app.post(at('/location/change'), action(() => session.changeLocation()))
 
   app.post(
-    '/packages',
+    at('/packages'),
     bodyLimit({
       maxSize: MAX_UPLOAD_BYTES,
       onError: (c) => {
         session.error = m.packages.tooLarge
-        return c.redirect('/', 303)
+        return c.redirect(home, 303)
       },
     }),
     action(async (c) => {
@@ -287,7 +292,7 @@ export function createApp(options: AppOptions): Hono<Env> {
   )
 
   app.post(
-    '/confirm/start',
+    at('/confirm/start'),
     action(async (c) => {
       const body = await c.req.parseBody({ all: true })
       const values = body.acknowledged
@@ -295,28 +300,41 @@ export function createApp(options: AppOptions): Hono<Env> {
       await session.startUpdate(new Set(acknowledged))
     }),
   )
-  app.post('/confirm/back', action(() => session.backToPackages()))
+  app.post(at('/confirm/back'), action(() => session.backToPackages()))
 
-  app.post('/job/abort', action(() => session.abort()))
-  app.post('/job/retry', action(() => session.retry()))
-  app.post('/job/close', action(() => session.backToPackages()))
+  app.post(at('/job/abort'), action(() => session.abort()))
+  app.post(at('/job/retry'), action(() => session.retry()))
+  app.post(at('/job/close'), action(() => session.backToPackages()))
 
-  app.post('/restore/request', action(async (c) => session.requestRestore((await fieldsOf(c)).run ?? '')))
-  app.post('/restore/start', action(() => session.startRestore()))
-  app.post('/restore/cancel', action(() => session.backToPackages()))
+  app.post(at('/restore/request'), action(async (c) => session.requestRestore((await fieldsOf(c)).run ?? '')))
+  app.post(at('/restore/start'), action(() => session.startRestore()))
+  app.post(at('/restore/cancel'), action(() => session.backToPackages()))
 
-  // 実行中の処理の進み具合を送り続ける。終わったら知らせて閉じる。
-  app.get('/events', (c) =>
+  // 開いている画面と、つないだままにする。実行中の処理があれば、進み具合を送り続ける。
+  //
+  // このプロセスが終了すると、接続が切れる。画面はそれを見て、自分を使えなくする（終了した後に
+  // 同じポートで待ち受けた別のプログラムへ、入力を送ってしまわないように）。後から待ち受けた
+  // 相手は、切れた接続をつなぎ直せないし、最初に送る `instance` も知らない。
+  app.get(at('/events'), (c) =>
     streamSSE(c, async (stream) => {
       let wake: (() => void) | undefined
       const unsubscribe = session.subscribe(() => wake?.())
       stream.onAbort(() => wake?.())
       try {
+        await stream.writeSSE({ event: 'hello', data: JSON.stringify({ instance }) })
+        let idle = false
         for (;;) {
           const snapshot = session.snapshot()
-          if (!snapshot || snapshot.status !== 'running') break
-          const html = String(await (<JobProgress snapshot={snapshot} />))
-          await stream.writeSSE({ event: 'progress', data: JSON.stringify({ html }) })
+          if (snapshot?.status === 'running') {
+            const html = String(await (<JobProgress snapshot={snapshot} />))
+            await stream.writeSSE({ event: 'progress', data: JSON.stringify({ html }) })
+            idle = false
+          } else {
+            // 実行中の処理が無い。処理を表示している画面は、これを受け取って読み直す。
+            // 2 度目からは、つながっていることが分かるように送るだけ。
+            await stream.writeSSE({ event: idle ? 'ping' : 'finished', data: '{}' })
+            idle = true
+          }
           if (stream.aborted || stream.closed) return
           // 知らせが無くても、つながっていることが分かるように、ときどき送る。
           let timer: NodeJS.Timeout | undefined
@@ -327,17 +345,16 @@ export function createApp(options: AppOptions): Hono<Env> {
           clearTimeout(timer)
           if (stream.aborted || stream.closed) return
         }
-        await stream.writeSSE({ event: 'finished', data: '{}' })
       } finally {
         unsubscribe()
       }
     }),
   )
 
-  app.post('/quit', async (c) => {
+  app.post(at('/quit'), async (c) => {
     if (session.job?.status === 'running') {
       session.error = m.job.alreadyRunning
-      return c.redirect('/', 303)
+      return c.redirect(home, 303)
     }
     // 応答を返してから終了する。
     setTimeout(() => options.onQuit?.(), 200).unref()
