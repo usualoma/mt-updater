@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import type { AddressInfo, ListenOptions } from 'node:net'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { createAdaptorServer } from '@hono/node-server'
 import type { Hono } from 'hono'
 import { m } from './messages.js'
@@ -255,18 +255,30 @@ export function launchPageOf(targets: LaunchTargets): string {
  * 引数はほかの利用者からも見えるので、合い言葉を含む URL をここに渡してはいけない。
  */
 export function openInBrowser(path: string): void {
-  const [command, args] =
-    process.platform === 'darwin'
-      ? ['open', [path]]
-      : process.platform === 'win32'
-        ? // cmd の `start` は、パスに `&` などがあると別のコマンドとして解釈してしまうので使わない。
-          ['explorer.exe', [path]]
-        : ['xdg-open', [path]]
+  const [command, args] = openCommandOf(path)
   try {
-    const child = spawn(command as string, args as string[], { stdio: 'ignore', detached: true })
+    const child = spawn(command, args, { stdio: 'ignore', detached: true })
     child.on('error', () => undefined)
     child.unref()
   } catch {
     // 何もしない
   }
+}
+
+/**
+ * 手元のファイルを既定のブラウザーで開くための、コマンドと引数。
+ */
+export function openCommandOf(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): [command: string, args: string[]] {
+  if (platform === 'darwin') return ['open', [path]]
+  if (platform !== 'win32') return ['xdg-open', [path]]
+  // cmd の `start` は、パスに `&` などがあると別のコマンドとして解釈してしまうので使わない。
+  //
+  // 名前だけで起動すると、Windows では、コマンドを実行したディレクトリにある同じ名前の
+  // ファイルが先に見つかることがある。Windows のディレクトリにあるものを、場所を付けて指定する。
+  const root = env.SystemRoot || env.SYSTEMROOT || env.windir || 'C:\\Windows'
+  return [win32.join(root, 'explorer.exe'), [path]]
 }
