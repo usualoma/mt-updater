@@ -36,6 +36,18 @@ npx @usualoma/mt-updater
 5. **確認**：置き換える・追加する・削除するファイルの件数と一覧を表示します。この時点では、接続先に何も書き込んでいません。
 6. **更新**：進み具合を表示します。終わると、この後に行うこと（管理画面へのサインイン、データベースのアップグレードなど）を案内します。
 
+### ssh-agent を使うとき
+
+認証で「ssh-agent」を選ぶと、環境変数 `SSH_AUTH_SOCK` が指すエージェントを使います。`~/.ssh/config` の `IdentityAgent` は読みません。
+
+[1Password の SSH エージェント](https://developer.1password.com/docs/ssh/agent/)を使うときは、`SSH_AUTH_SOCK` を 1Password のソケットに向けて起動します。macOS での既定の場所は、次のとおりです。
+
+```bash
+SSH_AUTH_SOCK="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock" npx @usualoma/mt-updater
+```
+
+Linux では `~/.1password/agent.sock` です。接続するときに、1Password が鍵を使ってよいかを尋ねます。
+
 ### 接続先に CHECKSUMS が無いとき
 
 `CHECKSUMS` がパッケージに入ったのは 8.0.2 からです。それより前のバージョンが設置されているサーバーには `CHECKSUMS` が無いので、どのファイルが Movable Type のものかを知るために、**設置済みと同じバージョンのパッケージ**も選びます。違うバージョンのパッケージを選んだときは、サーバーの `lib/MT.pm` と比べて気づき、更新を始める前に止まります。
