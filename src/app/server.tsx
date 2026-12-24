@@ -13,6 +13,7 @@ import { Session, SessionError, type ConnectInput, type PackageInput, type Step 
 import {
   ConfirmView,
   ConnectView,
+  EnterPage,
   JobProgress,
   JobView,
   LocationView,
@@ -32,6 +33,8 @@ export interface AppOptions {
   token: string
   /** 受け付ける Host ヘッダー（`127.0.0.1:12345` など）。DNS リバインディングへの対策。 */
   hosts: string[]
+  /** 合い言葉つきの URL が開かれたときに呼ばれる。 */
+  onOpened?: () => void
   /** 〔終了する〕が押されたときに呼ばれる。 */
   onQuit?: () => void
 }
@@ -91,8 +94,13 @@ export function createApp(options: AppOptions): Hono<Env> {
     if (c.req.method === 'GET' && c.req.path === '/' && c.req.query('token') !== undefined) {
       if (!sameToken(c.req.query('token'), token)) return forbidden()
       setCookie(c, cookieName, token, { httpOnly: true, sameSite: 'Strict', path: '/' })
-      // 合い言葉を、アドレス欄と履歴に残さない。
-      return c.redirect('/', 303)
+      options.onOpened?.()
+      // 合い言葉を、アドレス欄と履歴に残さないよう、合い言葉の無い URL に移す。
+      //
+      // 303 では移さない。起動のときは手元の転送用のファイルからここに来るので、ブラウザーは
+      // 「ほかのサイトから始まった移動」として扱い、303 の先にも SameSite=Strict の Cookie を
+      // 送らない。この画面（自分のサイト）から移れば、Cookie が送られる。
+      return render(c, <EnterPage nonce={c.get('nonce')} />)
     }
     if (!sameToken(getCookie(c, cookieName), token)) return forbidden()
 

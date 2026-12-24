@@ -145,8 +145,12 @@ describe('画面を開けるのは、起動した本人のブラウザーだけ'
 
     const response = await visitor.open(TOKEN)
 
-    expect(response.status).toBe(303)
-    expect(response.headers.get('location')).toBe('/')
+    // 303 ではなく、自分のページから移る（転送用のファイルから開いても、Cookie が送られるように）。
+    expect(response.status).toBe(200)
+    const html = await response.text()
+    expect(html).toContain("location.replace('/')")
+    expect(html).toContain('<meta http-equiv="refresh" content="0;url=/"')
+    expect(html).not.toContain(TOKEN)
     expect(response.headers.get('set-cookie')).toMatch(/HttpOnly/i)
     expect(response.headers.get('set-cookie')).toMatch(/SameSite=Strict/i)
     expect((await visitor.request('/')).status).toBe(200)

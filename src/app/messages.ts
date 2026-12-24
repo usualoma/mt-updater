@@ -15,6 +15,7 @@ export const m = {
     connectedTo: (destination: string) => `接続先：${destination}`,
     notFound: 'ページが見つかりません。',
     forbidden: 'この画面は、起動したときにターミナルに表示された URL から開いてください。',
+    launchLink: '画面が開かないときは、ここを押してください。',
     busy: '処理中です…',
     unexpected: (message: string) => `処理できませんでした：${message}`,
   },

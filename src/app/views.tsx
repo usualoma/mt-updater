@@ -105,6 +105,27 @@ export const MessagePage: FC<{ nonce: string; heading: string; detail?: string }
   </html>
 )
 
+/**
+ * 合い言葉を受け取った直後に出す画面。すぐに、合い言葉の無い URL（`/`）に移る。
+ * 履歴を置き換えて移るので、合い言葉の入った URL は「戻る」でも現れない。
+ */
+export const EnterPage: FC<{ nonce: string }> = ({ nonce }) => (
+  <html lang="ja">
+    <head>
+      <meta charset="utf-8" />
+      <script nonce={nonce} dangerouslySetInnerHTML={{ __html: "location.replace('/')" }} />
+      {/* スクリプトが動かないブラウザーでも移れるようにする。 */}
+      <meta http-equiv="refresh" content="0;url=/" />
+      <title>{m.app.title}</title>
+    </head>
+    <body>
+      <p>
+        <a href="/">{m.app.launchLink}</a>
+      </p>
+    </body>
+  </html>
+)
+
 // ---- 接続 ----
 
 export const ConnectView: FC<{ draft: Partial<Profile> | undefined; profiles: Profile[] }> = ({ draft, profiles }) => {

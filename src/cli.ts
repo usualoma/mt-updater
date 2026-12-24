@@ -72,7 +72,9 @@ async function main(argv: string[]): Promise<void> {
   })
   process.on('SIGINT', stop)
   process.on('SIGTERM', stop)
-  if (parsed.open) openInBrowser(app.url)
+  // 合い言葉を含む URL は、コマンドの引数に渡さない。転送用のファイルを開かせる。
+  // ファイルを作れなければ開かない（URL はターミナルに出してある）。
+  if (parsed.open) void app.createLaunchPage().then(openInBrowser, () => undefined)
 }
 
 main(process.argv.slice(2)).catch((error: unknown) => {

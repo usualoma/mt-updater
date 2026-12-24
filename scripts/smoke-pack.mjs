@@ -75,7 +75,7 @@ try {
 
   // 合い言葉つきの URL で Cookie を受け取り、その Cookie で画面を開く。
   const first = await fetch(url, { redirect: 'manual' })
-  check(first.status === 303, `合い言葉つきの URL が ${first.status} を返しました`)
+  check(first.status === 200, `合い言葉つきの URL が ${first.status} を返しました`)
   const cookie = first.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ')
   const origin = new URL(url).origin
   const page = await fetch(`${origin}/`, { headers: { cookie } })

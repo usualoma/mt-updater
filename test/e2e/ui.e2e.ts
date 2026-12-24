@@ -1,4 +1,6 @@
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { chromium, type Browser, type Page } from 'playwright'
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import { m } from '../../src/app/messages.js'
@@ -109,8 +111,12 @@ it('接続から、更新、復元、終了までを画面で操作できる', a
   problems.length = 0
 
   // ---- 接続 ----
-  await page.goto(app.url)
-  expect(page.url()).toBe(`http://127.0.0.1:${app.port}/`)
+  // 起動したときと同じように、転送用のファイルから開く（合い言葉をコマンドの引数に載せないため）。
+  const launchPage = await app.createLaunchPage()
+  await page.goto(pathToFileURL(launchPage).href)
+  await page.waitForURL(`http://127.0.0.1:${app.port}/`)
+  // 開いたら、合い言葉の入ったファイルは残さない。
+  await expect.poll(() => existsSync(launchPage)).toBe(false)
   await page.getByLabel(m.connect.host).fill('mt.example.com')
   await page.getByLabel(m.connect.username).fill('mt')
 
