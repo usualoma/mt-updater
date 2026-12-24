@@ -138,6 +138,12 @@ interface Connection {
   concurrency: number
 }
 
+interface PendingConnect {
+  config: ConnectionConfig
+  profile: Profile
+  concurrency: number
+}
+
 const PHASES: Record<JobKind, string[]> = {
   update: ['scan', 'verify', 'upload', 'remove', 'checksums'],
   restore: ['scan', 'restore', 'remove', 'checksums'],
@@ -185,7 +191,12 @@ export class Session {
   private readonly retryDelayMs: number | undefined
   private connection: Connection | undefined
   /** 承認待ちのあいだ持っておく、接続の内容 */
-  private pendingConnect: { config: ConnectionConfig; profile: Profile; concurrency: number } | undefined
+  private pendingConnect: PendingConnect | undefined
+  /**
+   * 接続の操作（接続、承認、取り消し、切断）の通し番号。操作を受けるたびに進める。
+   * 接続を待つあいだに次の操作を受けたら、古い試行の結果は状態に反映しない。
+   */
+  private attempt = 0
   private workDir: string | undefined
   private packageSerial = 0
   private abortController: AbortController | undefined
@@ -225,11 +236,16 @@ export class Session {
 
   async connect(input: ConnectInput): Promise<void> {
     this.assertIdle()
+    await this.asLatestAttempt((attempt) => this.connectTo(input, attempt))
+  }
+
+  private async connectTo(input: ConnectInput, attempt: number): Promise<void> {
     const host = input.host.trim()
     const username = input.username.trim()
     const port = input.port ?? defaultPortOf(input.protocol, input.implicit)
     const destination: Destination = { protocol: input.protocol, host, port, username }
     const previous = host && username ? await this.store.findProfile(destination) : undefined
+    if (attempt !== this.attempt) return
 
     const profile: Profile = { ...previous, ...destination, lastUsedAt: new Date().toISOString() }
     if (input.protocol === 'sftp') {
@@ -254,9 +270,12 @@ export class Session {
     }
 
     const config = await this.configOf(input, destination, concurrency)
-    await this.disconnect()
+    if (attempt !== this.attempt) return
+    this.assertIdle()
+    await this.reset()
+    if (attempt !== this.attempt) return
     this.connectDraft = profile
-    await this.open({ config, profile, concurrency })
+    await this.open({ config, profile, concurrency }, attempt)
   }
 
   /** 承認待ちの指紋を保存して、接続する。 */
@@ -265,8 +284,10 @@ export class Session {
     const connect = this.pendingConnect
     if (!pending || !connect || pending.expected !== undefined) throw new SessionError(m.app.notFound)
     const peer = { fingerprint: pending.fingerprint, approvedAt: new Date().toISOString() }
-    await this.store.trust(pending.destination, pending.keyType ? { ...peer, keyType: pending.keyType } : peer)
-    await this.open(connect)
+    await this.asLatestAttempt(async (attempt) => {
+      await this.store.trust(pending.destination, pending.keyType ? { ...peer, keyType: pending.keyType } : peer)
+      await this.open(connect, attempt)
+    })
   }
 
   /** 前回承認した指紋を消して、確認からやり直す。 */
@@ -275,11 +296,15 @@ export class Session {
     const connect = this.pendingConnect
     if (!pending || !connect || pending.expected === undefined) throw new SessionError(m.app.notFound)
     if (!confirmed) throw new SessionError(m.trust.forgetRequired)
-    await this.store.forget(pending.destination)
-    await this.open(connect)
+    await this.asLatestAttempt(async (attempt) => {
+      await this.store.forget(pending.destination)
+      await this.open(connect, attempt)
+    })
   }
 
   cancelTrust(): void {
+    // 承認の後の接続が進んでいても、その結果は使わない。
+    this.attempt++
     this.pendingTrust = undefined
     this.pendingConnect = undefined
     this.step = 'connect'
@@ -287,6 +312,13 @@ export class Session {
 
   async disconnect(): Promise<void> {
     this.assertIdle()
+    // 進行中の接続の試行があっても、その結果は使わない。
+    this.attempt++
+    await this.reset()
+  }
+
+  /** 接続と、接続先に結び付いた状態を捨てる。 */
+  private async reset(): Promise<void> {
     const connection = this.connection
     this.connection = undefined
     this.pendingTrust = undefined
@@ -306,6 +338,8 @@ export class Session {
 
   /** 終了するときの後始末。実行中の処理は中断する。 */
   async dispose(): Promise<void> {
+    // 進行中の接続の試行があれば、完了しても使わずに閉じさせる。
+    this.attempt++
     this.abortController?.abort()
     // 中断したことが実行記録に残るまで待つ（待ちすぎない）。
     let timer: NodeJS.Timeout | undefined
@@ -356,8 +390,37 @@ export class Session {
     return { protocol: 'sftp', host, port, username, auth: { type: 'password', password: input.password } }
   }
 
-  /** 保存してある指紋を使って接続する。相手を確かめられなければ、承認待ちにする。 */
-  private async open(connect: { config: ConnectionConfig; profile: Profile; concurrency: number }): Promise<void> {
+  /**
+   * 接続の操作を 1 つ、最新の試行として進める。
+   * 待つあいだに次の操作を受けていたら、失敗しても伝えない（画面に出すのは、新しい操作の結果）。
+   */
+  private async asLatestAttempt(work: (attempt: number) => Promise<void>): Promise<void> {
+    const attempt = ++this.attempt
+    try {
+      await work(attempt)
+    } catch (error) {
+      if (attempt === this.attempt) throw error
+    }
+  }
+
+  /**
+   * 接続した後の調べのあいだに、次の操作を受けたかどうか。受けていたら、この試行は画面の状態に手を付けない。
+   * この試行の接続が残っていれば（承認待ちの取り消しでは残る）、使わないので閉じる。
+   */
+  private async superseded(attempt: number, connection: Connection): Promise<boolean> {
+    if (attempt === this.attempt) return false
+    if (this.connection === connection) {
+      this.connection = undefined
+      await connection.fs.close().catch(() => undefined)
+    }
+    return true
+  }
+
+  /**
+   * 保存してある指紋を使って接続する。相手を確かめられなければ、承認待ちにする。
+   * `attempt` が最新でなくなっていたら、結果を状態に反映せずに終える。
+   */
+  private async open(connect: PendingConnect, attempt: number): Promise<void> {
     const { profile } = connect
     const destination: Destination = {
       protocol: profile.protocol,
@@ -366,6 +429,7 @@ export class Session {
       username: profile.username,
     }
     const trusted = (await this.store.trustedPeer(destination))?.fingerprint
+    if (attempt !== this.attempt) return
     const config: ConnectionConfig =
       connect.config.protocol === 'sftp'
         ? { ...connect.config, ...(trusted ? { trustedHostKey: trusted } : {}) }
@@ -379,6 +443,8 @@ export class Session {
     try {
       fs = await this.connectWith(config)
     } catch (error) {
+      // 古い試行に示された指紋で、承認待ちの指紋や画面を書き換えない。
+      if (attempt !== this.attempt) return
       const untrusted = isConnectError(error, 'HOST_KEY_UNKNOWN') || isConnectError(error, 'CERTIFICATE_UNTRUSTED')
       const changed = isConnectError(error, 'HOST_KEY_CHANGED') || isConnectError(error, 'CERTIFICATE_CHANGED')
       if (isConnectError(error) && error.fingerprint && (untrusted || changed)) {
@@ -400,14 +466,23 @@ export class Session {
       throw new SessionError(isConnectError(error) ? error.message : m.app.unexpected(messageOf(error)))
     }
 
+    if (attempt !== this.attempt) {
+      // 遅れて完了した古い試行の接続は、現在の接続と差し替えずに閉じる。
+      await fs.close().catch(() => undefined)
+      return
+    }
+
     this.pendingTrust = undefined
     this.pendingConnect = undefined
     this.connectDraft = undefined
-    this.connection = { fs, config, destination, profile, concurrency: connect.concurrency }
+    const connection: Connection = { fs, config, destination, profile, concurrency: connect.concurrency }
+    this.connection = connection
     await this.store.saveProfile(profile)
+    if (await this.superseded(attempt, connection)) return
 
     // 前回の場所に MT があれば、そのまま進む。無ければ、場所を選んでもらう。
     const known = profile.mtDir ? await this.inspect(profile.mtDir).catch(() => undefined) : undefined
+    if (await this.superseded(attempt, connection)) return
     if (known) {
       this.location = known
       this.staticDir = profile.staticDir
@@ -415,9 +490,13 @@ export class Session {
       return
     }
     const home = (await fs.homeDirectory?.().catch(() => undefined)) ?? '/'
+    if (await this.superseded(attempt, connection)) return
     this.step = 'location'
     this.browse = { path: normalizeRemotePath(home), directories: [], looksLikeMt: false }
-    await this.browseTo(profile.mtDir ?? home).catch(() => this.browseTo(home).catch(() => undefined))
+    await this.browseOn(connection, profile.mtDir ?? home).catch(() =>
+      this.browseOn(connection, home).catch(() => undefined),
+    )
+    if (await this.superseded(attempt, connection)) return
     this.error = undefined
   }
 
@@ -425,10 +504,15 @@ export class Session {
 
   /** 接続先のディレクトリを開いて、中のディレクトリを一覧する。 */
   async browseTo(path: string): Promise<void> {
-    const { fs } = this.connected()
+    await this.browseOn(this.connected(), path)
+  }
+
+  /** `connection` の接続先を一覧する。待つあいだに接続が替わっていたら、結果は捨てる。 */
+  private async browseOn(connection: Connection, path: string): Promise<void> {
     const target = normalizeRemotePath(path)
     try {
-      const entries = await fs.list(target)
+      const entries = await connection.fs.list(target)
+      if (this.connection !== connection) return
       const names = new Set(entries.map((entry) => entry.name))
       this.browse = {
         path: target,
@@ -439,6 +523,7 @@ export class Session {
         looksLikeMt: names.has('mt.cgi') && names.has('lib'),
       }
     } catch (error) {
+      if (this.connection !== connection) return
       throw new SessionError(m.location.cannotList(target, messageOf(error)))
     }
   }
