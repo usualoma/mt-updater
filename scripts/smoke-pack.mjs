@@ -15,6 +15,12 @@ const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const shell = process.platform === 'win32'
 
+// `npm publish --dry-run` から呼ばれると、「実際には何もしない」という設定が環境変数で引き継がれ、
+// ここで呼ぶ npm も、配布物を書き出さず、入れもしなくなる。確かめるために実際に行うので、外す。
+const env = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'npm_config_dry_run'),
+)
+
 const EXPECTED_FILES = ['LICENSE', 'README.md', 'dist/THIRD-PARTY-LICENSES.txt', 'dist/cli.js', 'package.json']
 
 function check(condition, message) {
@@ -25,7 +31,7 @@ const work = await mkdtemp(join(tmpdir(), 'mt-updater-pack-'))
 let child
 try {
   // ---- 配布物の中身 ----
-  const packed = await run(npm, ['pack', '--json', '--pack-destination', work], { cwd: root, shell })
+  const packed = await run(npm, ['pack', '--json', '--pack-destination', work], { cwd: root, shell, env })
   const [info] = JSON.parse(packed.stdout)
   const files = info.files.map((file) => file.path).sort()
   check(
@@ -39,7 +45,7 @@ try {
   await run(
     npm,
     ['install', '--prefix', app, join(work, info.filename), '--offline', '--no-audit', '--no-fund', '--no-save'],
-    { cwd: work, shell },
+    { cwd: work, shell, env },
   )
   const installed = join(app, 'node_modules', ...pkg.name.split('/'))
   const others = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8')).dependencies
