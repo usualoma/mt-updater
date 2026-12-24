@@ -1,0 +1,11 @@
+Port 22
+PasswordAuthentication yes
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers mt
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp
+# 並行するテストが一度に接続しても断らない
+MaxStartups 100
+MaxSessions 100

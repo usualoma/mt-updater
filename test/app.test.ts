@@ -1,0 +1,619 @@
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { m } from '../src/app/messages.js'
+import { createApp } from '../src/app/server.js'
+import { Session } from '../src/app/session.js'
+import { Store } from '../src/app/store.js'
+import { RemoteFsError } from '../src/core/remote-fs.js'
+import type { RemoteLayout } from '../src/core/remote-path.js'
+import { ConnectError } from '../src/remote/errors.js'
+import type { ConnectionConfig, SftpConfig } from '../src/remote/index.js'
+import { appClient, fileOf, TEST_HOST, textOf, type AppClient } from './support/app-client.js'
+import { checksumsOf, makeTempDir, makeZip, mtFiles, underDirectory, type FixtureFile } from './support/fixtures.js'
+import { install } from './support/install.js'
+import { MemoryRemoteFs } from './support/memory-remote-fs.js'
+
+const TOKEN = 'test-token'
+const PASSWORD = 'correct horse battery staple'
+const FINGERPRINT = `SHA256:${'k'.repeat(43)}`
+const layout: RemoteLayout = { mtDir: '/home/mt/www/cgi-bin/mt', staticDir: '/home/mt/www/mt-static' }
+
+const oldFiles = (): FixtureFile[] => [
+  ...mtFiles('9.9.8').map((file) => (file.path === 'mt.cgi' ? { ...file, mode: 0o700 } : file)),
+  { path: 'lib/MT/Gone.pm', data: 'gone\n' },
+  { path: 'mt-static/old/a.js', data: '/* old */\n' },
+]
+const newFiles = (): FixtureFile[] => [
+  ...mtFiles('9.9.9'),
+  { path: 'mt-new.cgi', data: '#!/usr/bin/perl\n# new\n', mode: 0o755 },
+  { path: 'lib/MT/New.pm', data: 'new\n' },
+]
+
+let dir: string
+let cleanup: () => Promise<void>
+let fs: MemoryRemoteFs
+let store: Store
+let session: Session
+let client: AppClient
+/** 接続のたびに渡された設定 */
+let connections: ConnectionConfig[]
+/** サーバーが示すホスト鍵の指紋 */
+let hostKey: string
+let quitCalls: number
+
+async function archiveOf(name: string, files: FixtureFile[], options: { checksums?: boolean } = {}): Promise<File> {
+  const path = join(dir, `${name}.zip`)
+  const all = (options.checksums ?? true) ? [...files, { path: 'CHECKSUMS', data: checksumsOf(files) }] : files
+  await makeZip(path, underDirectory(name, all))
+  return fileOf(path)
+}
+
+const connectFields = (overrides: Record<string, string> = {}): Record<string, string> => ({
+  protocol: 'sftp',
+  host: 'mt.example.com',
+  port: '',
+  username: 'mt',
+  authType: 'password',
+  password: PASSWORD,
+  ...overrides,
+})
+
+/** 偽のサーバー。ホスト鍵とパスワードを確かめる。 */
+async function fakeConnect(config: ConnectionConfig): Promise<MemoryRemoteFs> {
+  connections.push(config)
+  const sftp = config as SftpConfig
+  if (sftp.trustedHostKey === undefined) {
+    throw new ConnectError('HOST_KEY_UNKNOWN', '未承認', { fingerprint: hostKey, keyType: 'ssh-ed25519' })
+  }
+  if (sftp.trustedHostKey !== hostKey) {
+    throw new ConnectError('HOST_KEY_CHANGED', '違う鍵', { fingerprint: hostKey, expected: sftp.trustedHostKey })
+  }
+  if (sftp.auth.type !== 'password' || sftp.auth.password !== PASSWORD) {
+    throw new ConnectError('AUTH_FAILED', '認証に失敗しました')
+  }
+  return fs
+}
+
+function newSession(): void {
+  session = new Session({ store, connect: fakeConnect, retryDelayMs: 0 })
+  client = appClient(
+    createApp({ session, token: TOKEN, hosts: [TEST_HOST], onQuit: () => quitCalls++ }),
+  )
+}
+
+beforeEach(async () => {
+  ;({ dir, cleanup } = await makeTempDir())
+  fs = new MemoryRemoteFs()
+  fs.homeDirectory = async () => '/home/mt'
+  install(fs, layout, oldFiles(), {
+    mtConfig: `StaticFilePath /var/www/vhosts/example${layout.staticDir}\nDBPassword db-secret\n`,
+  })
+  fs.put(`${layout.mtDir}/plugins/Mine/config.yaml`, 'name: Mine\n')
+  store = new Store(join(dir, 'home'))
+  connections = []
+  hostKey = FINGERPRINT
+  quitCalls = 0
+  newSession()
+  await client.open(TOKEN)
+})
+afterEach(async () => {
+  await session.dispose()
+  await cleanup()
+})
+
+/** 接続して、指紋を承認し、MT の場所を選ぶところまで進める。 */
+async function connectAndLocate(): Promise<string> {
+  await client.post('/connect', connectFields())
+  await client.post('/trust/approve')
+  return client.post('/location/choose', { path: layout.mtDir })
+}
+
+async function finished(): Promise<string> {
+  await session.settled()
+  return client.page()
+}
+
+describe('画面を開けるのは、起動した本人のブラウザーだけ', () => {
+  it('合い言葉の無いアクセスは断る', async () => {
+    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+
+    const response = await stranger.request('/')
+
+    expect(response.status).toBe(403)
+    expect(await response.text()).toContain(m.app.forbidden)
+  })
+
+  it('合い言葉が違えば断る', async () => {
+    const stranger = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+
+    expect((await stranger.open('wrong')).status).toBe(403)
+    expect((await stranger.request('/')).status).toBe(403)
+  })
+
+  it('合い言葉が合えば Cookie を渡し、合い言葉の無い URL に移す', async () => {
+    const visitor = appClient(createApp({ session, token: TOKEN, hosts: [TEST_HOST] }))
+
+    const response = await visitor.open(TOKEN)
+
+    expect(response.status).toBe(303)
+    expect(response.headers.get('location')).toBe('/')
+    expect(response.headers.get('set-cookie')).toMatch(/HttpOnly/i)
+    expect(response.headers.get('set-cookie')).toMatch(/SameSite=Strict/i)
+    expect((await visitor.request('/')).status).toBe(200)
+  })
+
+  it('ほかの名前（Host）でのアクセスは断る', async () => {
+    const response = await client.request('/', { headers: { host: 'attacker.example:45678' } })
+
+    expect(response.status).toBe(403)
+  })
+
+  it('ほかのサイトから送られたフォームは断る', async () => {
+    const body = new URLSearchParams(connectFields())
+
+    const foreign = await client.request('/connect', { method: 'POST', body, headers: { origin: 'https://attacker.example' } })
+    const missing = await client.request('/connect', { method: 'POST', body, headers: { origin: '' } })
+    const crossSite = await client.request('/connect', {
+      method: 'POST',
+      body,
+      headers: { 'sec-fetch-site': 'cross-site' },
+    })
+
+    expect([foreign.status, missing.status, crossSite.status]).toEqual([403, 403, 403])
+    expect(connections).toEqual([])
+  })
+
+  it('外部の読み込みやインラインの実行を許さないヘッダーを付ける', async () => {
+    const response = await client.request('/')
+
+    const csp = response.headers.get('content-security-policy') ?? ''
+    expect(csp).toContain("default-src 'none'")
+    expect(csp).toMatch(/script-src 'nonce-[^']+'/)
+    expect(csp).toContain("frame-ancestors 'none'")
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    // 自分のフォームの送信に Origin が付くようにする（no-referrer では null になる）。
+    expect(response.headers.get('referrer-policy')).toBe('same-origin')
+  })
+})
+
+describe('接続', () => {
+  it('初めてのサーバーでは、ホスト鍵の指紋を見せて承認を求める', async () => {
+    const html = await client.post('/connect', connectFields())
+
+    expect(html).toContain(m.trust.hostKeyHeading)
+    expect(html).toContain(FINGERPRINT)
+    expect(html).toContain('ssh-ed25519')
+    expect((await store.loadConfig()).trusted).toEqual({})
+  })
+
+  it('承認すると指紋を保存して接続し、MT の場所を選ぶ画面に進む', async () => {
+    await client.post('/connect', connectFields())
+
+    const html = await client.post('/trust/approve')
+
+    expect(html).toContain(m.location.heading)
+    // 接続した直後のディレクトリから始まる。
+    expect(html).toContain('<code id="current-path">/home/mt</code>')
+    expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(FINGERPRINT)
+    expect((connections.at(-1) as SftpConfig).trustedHostKey).toBe(FINGERPRINT)
+  })
+
+  it('承認しなければ、指紋を保存せず、接続もしない', async () => {
+    await client.post('/connect', connectFields())
+
+    const html = await client.post('/trust/cancel')
+
+    expect(html).toContain(m.connect.heading)
+    expect((await store.loadConfig()).trusted).toEqual({})
+    expect(connections).toHaveLength(1)
+  })
+
+  it('ホスト鍵が前回と違えば止める。承認のやり直しは、確かめたことのチェックが要る', async () => {
+    await connectAndLocate()
+    await client.post('/disconnect')
+    hostKey = `SHA256:${'x'.repeat(43)}`
+
+    const changed = await client.post('/connect', connectFields())
+    expect(changed).toContain(m.trust.changedHostKeyHeading)
+    expect(changed).toContain(FINGERPRINT)
+    expect(changed).toContain(hostKey)
+
+    // そのまま承認することはできない。
+    await client.post('/trust/approve')
+    expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(FINGERPRINT)
+    const unchecked = await client.post('/trust/forget')
+    expect(unchecked).toContain(m.trust.forgetRequired)
+    expect((await store.loadConfig()).trusted['sftp://mt.example.com:22']?.fingerprint).toBe(FINGERPRINT)
+
+    // 前回の指紋を消すと、初めてのサーバーと同じ確認からやり直す。
+    const again = await client.post('/trust/forget', { confirmed: '1' })
+    expect(again).toContain(m.trust.hostKeyHeading)
+    expect(again).toContain(hostKey)
+    expect((await store.loadConfig()).trusted).toEqual({})
+  })
+
+  it('認証に失敗したら、入力した内容（パスワード以外）を残して知らせる', async () => {
+    await connectAndLocate()
+    await client.post('/disconnect')
+
+    const html = await client.post('/connect', connectFields({ password: 'wrong-password' }))
+
+    expect(html).toContain(m.connect.heading)
+    expect(html).toContain('認証に失敗しました')
+    expect(html).toContain('value="mt.example.com"')
+    expect(html).not.toContain('wrong-password')
+  })
+
+  it('入力の誤りを知らせる', async () => {
+    expect(await client.post('/connect', connectFields({ host: ' ' }))).toContain(m.connect.hostRequired)
+    expect(await client.post('/connect', connectFields({ password: '' }))).toContain(m.connect.passwordRequired)
+    expect(await client.post('/connect', connectFields({ port: '70000' }))).toContain(m.connect.portInvalid)
+    expect(await client.post('/connect', connectFields({ concurrency: '9' }))).toContain(m.connect.concurrencyInvalid)
+    expect(await client.post('/connect', connectFields({ authType: 'key', keyPath: join(dir, 'no-such-key') }))).toContain(
+      '秘密鍵のファイルを読めません',
+    )
+    expect(connections).toEqual([])
+  })
+
+  it('秘密鍵はファイルから読み、パスフレーズと一緒に接続へ渡す', async () => {
+    const keyPath = join(dir, 'test-key')
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(keyPath, 'PRIVATE KEY CONTENT')
+
+    await client.post('/connect', connectFields({ authType: 'key', keyPath, passphrase: 'phrase', password: '' }))
+
+    expect((connections[0] as SftpConfig).auth).toEqual({
+      type: 'key',
+      privateKey: Buffer.from('PRIVATE KEY CONTENT'),
+      passphrase: 'phrase',
+    })
+  })
+
+  it('FTPS では、同時に処理する数だけ接続を開く設定を渡す', async () => {
+    await client.post('/connect', connectFields({ protocol: 'ftps', implicit: '1', concurrency: '2' }))
+
+    expect(connections[0]).toMatchObject({
+      protocol: 'ftps',
+      host: 'mt.example.com',
+      port: 990,
+      implicit: true,
+      connections: 2,
+      password: PASSWORD,
+    })
+  })
+
+  it('2 回目からは、保存した設定と指紋を使って、パッケージの画面まで進む', async () => {
+    await connectAndLocate()
+    await client.post('/disconnect')
+    newSession()
+    await client.open(TOKEN)
+
+    const form = await client.page()
+    expect(form).toContain('value="mt.example.com"')
+    expect(textOf(form)).toContain(`sftp://mt@mt.example.com:22 ${layout.mtDir}`)
+
+    const html = await client.post('/connect', connectFields())
+
+    expect(html).toContain(m.packages.heading)
+    expect(html).toContain('<dd id="installed-version">9.9.8</dd>')
+  })
+})
+
+describe('MT の場所', () => {
+  beforeEach(async () => {
+    await client.post('/connect', connectFields())
+    await client.post('/trust/approve')
+  })
+
+  it('ディレクトリをたどって選べる', async () => {
+    const home = await client.page()
+    expect(home).toContain('value="/home/mt/www"')
+
+    const www = await client.post('/location/browse', { path: '/home/mt/www' })
+    expect(www).toContain('value="/home/mt/www/cgi-bin"')
+    expect(www).toContain('value="/home/mt/www/mt-static"')
+    expect(www).not.toContain(m.location.looksLikeMt)
+
+    const mt = await client.post('/location/browse', { path: layout.mtDir })
+    expect(mt).toContain(m.location.looksLikeMt)
+
+    const chosen = await client.post('/location/choose', { path: layout.mtDir })
+    expect(chosen).toContain(m.packages.heading)
+    expect((await store.loadConfig()).profiles[0]?.mtDir).toBe(layout.mtDir)
+  })
+
+  it('MT が無いディレクトリは選べない', async () => {
+    const html = await client.post('/location/choose', { path: '/home/mt/www' })
+
+    expect(html).toContain(m.location.heading)
+    expect(textOf(html)).toContain(m.location.notMt('/home/mt/www'))
+  })
+
+  it('開けないディレクトリは、理由を知らせて元の場所にとどまる', async () => {
+    const html = await client.post('/location/browse', { path: '/no/such/dir' })
+
+    expect(textOf(html)).toContain('/no/such/dir を開けません')
+    expect(html).toContain('<code id="current-path">/home/mt</code>')
+  })
+})
+
+describe('更新と復元', () => {
+  it('パッケージを選ぶと更新内容を示し、更新して、元に戻せる', async () => {
+    const before = fs.snapshot()
+    await connectAndLocate()
+
+    const confirm = await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()), staticDir: '' })
+
+    expect(confirm).toContain(m.confirm.heading)
+    expect(confirm).toContain('<dd id="version-change">9.9.8 → 9.9.9</dd>')
+    expect(confirm).toContain(layout.staticDir)
+    expect(textOf(confirm)).toContain(m.confirm.staticSources['config-mapped'] as string)
+    expect(confirm).toContain('<li>lib/MT/New.pm</li>')
+    expect(confirm).toContain('<li>lib/MT/Gone.pm</li>')
+    // 調べただけでは、接続先を変えない。
+    expect(fs.snapshot()).toEqual(before)
+
+    await client.post('/confirm/start')
+    const done = await finished()
+
+    expect(done).toContain(m.job.updateCompleted)
+    expect(textOf(done)).toContain(m.job.updateSummary('9.9.9'))
+    expect(fs.content(`${layout.mtDir}/lib/MT/New.pm`)).toBe('new\n')
+    expect(fs.has(`${layout.mtDir}/lib/MT/Gone.pm`)).toBe(false)
+    expect(fs.content(`${layout.mtDir}/CHECKSUMS`)).toBe(checksumsOf(newFiles()))
+    expect(fs.modeOf(`${layout.mtDir}/mt.cgi`)).toBe(0o700)
+    expect(fs.content(`${layout.mtDir}/plugins/Mine/config.yaml`)).toBe('name: Mine\n')
+
+    // 結果の画面から、元に戻せる。
+    const runId = done.match(/name="run" value="([^"]+)"/)?.[1] as string
+    const restore = await client.post('/restore/request', { run: runId })
+    expect(restore).toContain(m.restore.heading)
+    expect(restore).toContain(`<dd id="restore-versions">${m.restore.versionChange('9.9.8', '9.9.9')}</dd>`)
+
+    await client.post('/restore/start')
+    const restored = await finished()
+
+    expect(restored).toContain(m.job.restoreCompleted)
+    expect(fs.snapshot()).toEqual(before)
+
+    // 記録に残り、復元済みと表示される。
+    const list = await client.post('/job/close')
+    expect(list).toContain('<dd id="installed-version">9.9.8</dd>')
+    expect(textOf(list)).toContain(m.packages.runStatus.restored)
+  })
+
+  it('パスワードを、画面にもファイルにも残さない', async () => {
+    await connectAndLocate()
+    await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()) })
+    await client.post('/confirm/start')
+    await finished()
+
+    for (const html of client.pages) expect(html).not.toContain(PASSWORD)
+    const files = await readdir(store.baseDir, { recursive: true })
+    for (const name of files) {
+      const path = join(store.baseDir, name)
+      if (!(await stat(path)).isFile()) continue
+      const content = await readFile(path, 'latin1')
+      expect(content.includes(PASSWORD), name).toBe(false)
+      // mt-config.cgi の中身（データベースのパスワード）も保存しない。
+      expect(content.includes('db-secret'), name).toBe(false)
+    }
+    const config = JSON.parse(await readFile(join(store.baseDir, 'config.json'), 'utf8')) as { profiles: object[] }
+    expect(Object.keys(config.profiles[0] as object).sort()).toEqual(
+      ['authType', 'host', 'lastUsedAt', 'mtDir', 'port', 'protocol', 'username'].sort(),
+    )
+  })
+
+  it.skipIf(process.platform === 'win32')('保存するファイルは、本人だけが読める', async () => {
+    await connectAndLocate()
+
+    expect((await stat(join(store.baseDir, 'config.json'))).mode & 0o777).toBe(0o600)
+    expect((await stat(store.baseDir)).mode & 0o777).toBe(0o700)
+  })
+
+  it('パッケージでないファイルは、理由を知らせて受け付けない', async () => {
+    await connectAndLocate()
+
+    const html = await client.post('/packages', { newPackage: new File(['not an archive'], 'note.txt') })
+
+    expect(html).toContain(m.packages.heading)
+    expect(html).toContain('class="alert error"')
+  })
+
+  it('CHECKSUMS の無いパッケージは、新しい側として受け付けない', async () => {
+    await connectAndLocate()
+
+    const html = await client.post('/packages', {
+      newPackage: await archiveOf('MT-9.9.9', newFiles(), { checksums: false }),
+    })
+
+    expect(textOf(html)).toContain('パッケージに CHECKSUMS がありません')
+  })
+
+  it('接続先が既に同じ内容なら、更新を始めさせない', async () => {
+    await connectAndLocate()
+
+    const html = await client.post('/packages', { newPackage: await archiveOf('MT-9.9.8', oldFiles()) })
+
+    expect(html).toContain(m.confirm.nothingToDo)
+    expect(html).not.toContain('action="/confirm/start"')
+    await client.post('/confirm/start')
+    expect(session.job).toBeUndefined()
+  })
+
+  it('古いバージョンへの入れ替えは、確かめたことのチェックが無ければ始めない', async () => {
+    await connectAndLocate()
+    const older = mtFiles('9.9.7')
+
+    const confirm = await client.post('/packages', { newPackage: await archiveOf('MT-9.9.7', older) })
+    expect(textOf(confirm)).toContain(m.confirm.downgrade('9.9.8', '9.9.7'))
+
+    const refused = await client.post('/confirm/start')
+    expect(refused).toContain(m.confirm.acknowledgeRequired)
+    expect(session.job).toBeUndefined()
+
+    await client.post('/confirm/start', { acknowledged: 'downgrade' })
+    expect(await finished()).toContain(m.job.updateCompleted)
+  })
+
+  it('途中で止まったら理由を示し、〔続きから実行する〕で最後まで進む', async () => {
+    await connectAndLocate()
+    await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()) })
+    fs.failWith = (operation) =>
+      operation.op === 'upload' && operation.path.includes('/lib/MT/')
+        ? new RemoteFsError('EACCES', '書き込めません')
+        : undefined
+
+    await client.post('/confirm/start')
+    const failed = await finished()
+
+    expect(failed).toContain(m.job.updateFailed)
+    expect(textOf(failed)).toContain('書き込めません')
+    const firstRun = session.job?.runDir
+
+    fs.failWith = undefined
+    await client.post('/job/retry')
+    const done = await finished()
+
+    expect(done).toContain(m.job.updateCompleted)
+    expect(session.job?.runDir).toBe(firstRun)
+    expect(fs.content(`${layout.mtDir}/CHECKSUMS`)).toBe(checksumsOf(newFiles()))
+    expect(await readdir(store.runsDir)).toHaveLength(1)
+  })
+
+  it('起動し直しても、同じパッケージを選べば、前回の続きから進む', async () => {
+    await connectAndLocate()
+    await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()) })
+    fs.failWith = (operation) =>
+      operation.op === 'remove' ? new RemoteFsError('EACCES', '消せません') : undefined
+    await client.post('/confirm/start')
+    expect(await finished()).toContain(m.job.updateFailed)
+    fs.failWith = undefined
+    await session.dispose()
+
+    newSession()
+    await client.open(TOKEN)
+    const list = await client.post('/connect', connectFields())
+    expect(textOf(list)).toContain(m.packages.runStatus.failed)
+    expect(textOf(list)).toContain(m.packages.notRestorable.NOT_COMPLETED)
+
+    const confirm = await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()) })
+    expect(confirm).toContain(m.confirm.resumeNote)
+
+    await client.post('/confirm/start')
+    expect(await finished()).toContain(m.job.updateCompleted)
+    expect(await readdir(store.runsDir)).toHaveLength(1)
+    // 続きから完了させた更新も、最初に取ったバックアップで元に戻せる。
+    const runs = await store.listRuns()
+    expect(runs[0]?.record).toMatchObject({ status: 'completed', backupComplete: true, fromVersion: '9.9.8' })
+  })
+
+  it('実行中は進み具合を送り、〔中断する〕で止められる', async () => {
+    await connectAndLocate()
+    await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()) })
+    // アップロードを止めておく。
+    let release = (): void => undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const upload = fs.upload.bind(fs)
+    fs.upload = async (...args) => {
+      await gate
+      return upload(...args)
+    }
+
+    const running = await client.post('/confirm/start')
+    expect(running).toContain(m.job.updateHeading)
+    expect(running).toContain('data-running="true"')
+    // 実行中は、切断や終了のボタンを出さない。
+    expect(running).not.toContain('action="/quit"')
+
+    const events = await client.request('/events')
+    expect(events.headers.get('content-type')).toContain('text/event-stream')
+    const reader = (events.body as ReadableStream<Uint8Array>).getReader()
+    const first = new TextDecoder().decode((await reader.read()).value)
+    expect(first).toContain('event: progress')
+    expect(first).toContain('data-phase=\\"upload\\"')
+
+    // 実行中に別の操作はできない。
+    expect(await client.post('/disconnect')).toContain(m.job.alreadyRunning)
+
+    await client.post('/job/abort')
+    release()
+    let rest = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      rest += new TextDecoder().decode(value)
+    }
+    expect(rest).toContain('event: finished')
+
+    const aborted = await finished()
+    expect(aborted).toContain(m.job.updateAborted)
+    expect(aborted).toContain('action="/job/retry"')
+  })
+})
+
+describe('接続先に CHECKSUMS が無いとき', () => {
+  beforeEach(() => {
+    fs = new MemoryRemoteFs()
+    install(fs, { mtDir: layout.mtDir, staticDir: `${layout.mtDir}/mt-static` }, oldFiles(), { checksums: false })
+  })
+
+  it('設置済みのバージョンのパッケージも選んでもらう', async () => {
+    const page = await connectAndLocate()
+    expect(page).toContain('name="oldPackage"')
+    expect(textOf(page)).toContain(m.packages.oldPackageHelp('9.9.8'))
+
+    const missing = await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()) })
+    expect(missing).toContain(m.packages.oldRequired)
+    // 読み込んだ新しいパッケージは、選び直さなくてよい。
+    expect(textOf(missing)).toContain(m.packages.loaded('MT-9.9.9.zip', '9.9.9'))
+
+    const wrong = await client.post('/packages', {
+      oldPackage: await archiveOf('MT-9.9.7', mtFiles('9.9.7'), { checksums: false }),
+    })
+    expect(textOf(wrong)).toContain('指定されたパッケージは、設置済みの Movable Type と一致しません')
+
+    const confirm = await client.post('/packages', {
+      oldPackage: await archiveOf('MT-9.9.8', oldFiles(), { checksums: false }),
+    })
+    expect(confirm).toContain(m.confirm.heading)
+    expect(textOf(confirm)).toContain(m.confirm.oldSources.package)
+
+    await client.post('/confirm/start')
+    expect(await finished()).toContain(m.job.updateCompleted)
+    expect(fs.content(`${layout.mtDir}/CHECKSUMS`)).toBe(checksumsOf(newFiles()))
+  })
+})
+
+describe('mt-static の場所が分からないとき', () => {
+  it('接続上の場所を入力してもらう', async () => {
+    const elsewhere = { mtDir: layout.mtDir, staticDir: '/home/mt/assets/static' }
+    fs = new MemoryRemoteFs()
+    install(fs, elsewhere, oldFiles())
+    await connectAndLocate()
+
+    const asked = await client.post('/packages', { newPackage: await archiveOf('MT-9.9.9', newFiles()) })
+    expect(asked).toContain(m.packages.heading)
+    expect(textOf(asked)).toContain(m.packages.staticDirNeeded(undefined))
+
+    const wrong = await client.post('/packages', { staticDir: '/home/mt/assets' })
+    expect(textOf(wrong)).toContain('/home/mt/assets に mt-static が見つかりません')
+
+    const confirm = await client.post('/packages', { staticDir: elsewhere.staticDir })
+    expect(confirm).toContain(m.confirm.heading)
+    expect(textOf(confirm)).toContain(m.confirm.staticSources.user as string)
+    // 入力した場所は、次回のために保存する。
+    expect((await store.loadConfig()).profiles[0]?.staticDir).toBe(elsewhere.staticDir)
+  })
+})
+
+describe('終了', () => {
+  it('〔終了する〕で、終了の処理を呼ぶ', async () => {
+    const html = await client.post('/quit')
+
+    expect(html).toContain(m.app.quitDone)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(quitCalls).toBe(1)
+  })
+})

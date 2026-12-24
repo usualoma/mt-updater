@@ -1,0 +1,317 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createWriteStream } from 'node:fs'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import type { ReadableStream as WebReadableStream } from 'node:stream/web'
+import { Hono, type Context } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
+import { getCookie, setCookie } from 'hono/cookie'
+import type { Child } from 'hono/jsx'
+import { streamSSE } from 'hono/streaming'
+import { m } from './messages.js'
+import { Session, SessionError, type ConnectInput, type PackageInput, type Step } from './session.js'
+import {
+  ConfirmView,
+  ConnectView,
+  JobProgress,
+  JobView,
+  LocationView,
+  MessagePage,
+  PackageView,
+  Page,
+  RestoreView,
+  TrustView,
+} from './views.js'
+
+export interface AppOptions {
+  session: Session
+  /**
+   * この画面を開くための合い言葉。起動時に作り、ターミナルに出す URL に含める。
+   * 手元のほかのプログラムや、ブラウザーで開いているほかのサイトから操作されないようにする。
+   */
+  token: string
+  /** 受け付ける Host ヘッダー（`127.0.0.1:12345` など）。DNS リバインディングへの対策。 */
+  hosts: string[]
+  /** 〔終了する〕が押されたときに呼ばれる。 */
+  onQuit?: () => void
+}
+
+/**
+ * アップロードできるパッケージの大きさの上限（2 つ合わせて）。MT のパッケージは 30 MB ほど。
+ * 受け取った内容はいったんメモリに載るので、大きくしすぎない。
+ */
+const MAX_UPLOAD_BYTES = 300 * 1024 ** 2
+
+const STEP_INDEX: Partial<Record<Step, number>> = { connect: 0, trust: 0, location: 1, package: 2, confirm: 3 }
+
+type Env = { Variables: { nonce: string } }
+
+export function createToken(): string {
+  return randomBytes(32).toString('base64url')
+}
+
+export function createApp(options: AppOptions): Hono<Env> {
+  const { session, token } = options
+  const hosts = new Set(options.hosts.map((host) => host.toLowerCase()))
+  const origins = new Set(options.hosts.map((host) => `http://${host.toLowerCase()}`))
+  // ポートごとに名前を変える（Cookie はポートを区別しないので、同時に動かした別の起動と混ざらないように）。
+  const cookieName = `mt_updater_${options.hosts[0]?.split(':')[1] ?? '0'}`
+  const app = new Hono<Env>()
+
+  const render = async (c: Context<Env>, node: Child, status: 200 | 403 | 404 = 200): Promise<Response> =>
+    c.html(`<!DOCTYPE html>${await Promise.resolve(String(await node))}`, status)
+
+  app.use(async (c, next) => {
+    const nonce = randomBytes(16).toString('base64')
+    c.set('nonce', nonce)
+    await next()
+    c.header('Cache-Control', 'no-store')
+    c.header('X-Content-Type-Options', 'nosniff')
+    c.header('X-Frame-Options', 'DENY')
+    // no-referrer にすると、ブラウザーは自分のフォームの送信にも `Origin: null` を付けるので、
+    // 下の「ほかのサイトからの送信を断る」確認で、自分の画面まで断ってしまう。
+    c.header('Referrer-Policy', 'same-origin')
+    c.header(
+      'Content-Security-Policy',
+      `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; ` +
+        `form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    )
+  })
+
+  // ブラウザーが自動で取りに来るアイコン。無いことだけを伝える。
+  app.get('/favicon.ico', (c) => c.body(null, 204))
+
+  // 起動した本人のブラウザーからの操作だけを受け付ける。
+  app.use(async (c, next) => {
+    const forbidden = (): Promise<Response> =>
+      render(c, <MessagePage nonce={c.get('nonce')} heading={m.app.forbidden} />, 403)
+
+    if (!hosts.has((c.req.header('host') ?? '').toLowerCase())) return forbidden()
+
+    if (c.req.method === 'GET' && c.req.path === '/' && c.req.query('token') !== undefined) {
+      if (!sameToken(c.req.query('token'), token)) return forbidden()
+      setCookie(c, cookieName, token, { httpOnly: true, sameSite: 'Strict', path: '/' })
+      // 合い言葉を、アドレス欄と履歴に残さない。
+      return c.redirect('/', 303)
+    }
+    if (!sameToken(getCookie(c, cookieName), token)) return forbidden()
+
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+      // ほかのサイトのページから送られたフォームを受け付けない。
+      const origin = c.req.header('origin')
+      if (origin === undefined || !origins.has(origin.toLowerCase())) return forbidden()
+      const site = c.req.header('sec-fetch-site')
+      if (site !== undefined && site !== 'same-origin') return forbidden()
+    }
+    return next()
+  })
+
+  app.get('/', async (c) => {
+    const nonce = c.get('nonce')
+    const error = session.takeError()
+    const page = (children: Child, stepIndex = STEP_INDEX[session.step]): Promise<Response> =>
+      render(
+        c,
+        <Page
+          nonce={nonce}
+          stepIndex={stepIndex}
+          destination={session.destination}
+          controls={session.job?.status !== 'running'}
+          error={error}
+        >
+          {children}
+        </Page>,
+      )
+
+    switch (session.step) {
+      case 'trust':
+        if (session.pendingTrust) return page(<TrustView pending={session.pendingTrust} />)
+        break
+      case 'location':
+        if (session.browse) return page(<LocationView browse={session.browse} />)
+        break
+      case 'package':
+        if (session.location) {
+          return page(
+            <PackageView
+              location={session.location}
+              newPackage={session.newPackage}
+              oldPackage={session.oldPackage}
+              staticDir={session.staticDir}
+              staticDirNeeded={session.staticDirNeeded}
+              runs={await session.runs()}
+            />,
+          )
+        }
+        break
+      case 'confirm':
+        if (session.prepared) return page(<ConfirmView session={session} />)
+        break
+      case 'restore':
+        if (session.restoreTarget) return page(<RestoreView run={session.restoreTarget} />, undefined)
+        break
+      case 'job':
+        if (session.job) return page(<JobView job={session.job} />, session.job.kind === 'update' ? 4 : undefined)
+        break
+    }
+
+    const profiles = await session.savedProfiles().catch(() => [])
+    const selected = Number(c.req.query('profile') ?? Number.NaN)
+    const draft = profiles[selected] ?? session.connectDraft ?? profiles[0]
+    return page(<ConnectView draft={draft} profiles={profiles} />, 0)
+  })
+
+  /** 操作を行って、画面に戻る。問題は、次の画面で 1 度だけ見せる。 */
+  const action =
+    (handler: (c: Context<Env>) => Promise<void> | void) =>
+    async (c: Context<Env>): Promise<Response> => {
+      try {
+        await handler(c)
+      } catch (error) {
+        session.error =
+          error instanceof SessionError ? error.message : m.app.unexpected(error instanceof Error ? error.message : String(error))
+      }
+      return c.redirect('/', 303)
+    }
+
+  const fieldsOf = async (c: Context<Env>): Promise<Record<string, string>> => {
+    const fields: Record<string, string> = {}
+    for (const [key, value] of Object.entries(await c.req.parseBody())) {
+      if (typeof value === 'string') fields[key] = value
+    }
+    return fields
+  }
+
+  app.post(
+    '/connect',
+    action(async (c) => {
+      const fields = await fieldsOf(c)
+      const input: ConnectInput = {
+        protocol: fields.protocol === 'ftps' ? 'ftps' : 'sftp',
+        host: fields.host ?? '',
+        port: numberOf(fields.port),
+        username: fields.username ?? '',
+        authType: fields.authType === 'key' ? 'key' : fields.authType === 'agent' ? 'agent' : 'password',
+        password: fields.password || undefined,
+        keyPath: fields.keyPath || undefined,
+        passphrase: fields.passphrase || undefined,
+        implicit: fields.implicit === '1',
+        concurrency: numberOf(fields.concurrency),
+      }
+      await session.connect(input)
+    }),
+  )
+  app.post('/trust/approve', action(() => session.approveTrust()))
+  app.post('/trust/forget', action(async (c) => session.forgetTrust((await fieldsOf(c)).confirmed === '1')))
+  app.post('/trust/cancel', action(() => session.cancelTrust()))
+  app.post('/disconnect', action(() => session.disconnect()))
+
+  app.post('/location/browse', action(async (c) => session.browseTo((await fieldsOf(c)).path || '/')))
+  app.post('/location/choose', action(async (c) => session.chooseLocation((await fieldsOf(c)).path || '/')))
+  app.post('/location/change', action(() => session.changeLocation()))
+
+  app.post(
+    '/packages',
+    bodyLimit({
+      maxSize: MAX_UPLOAD_BYTES,
+      onError: (c) => {
+        session.error = m.packages.tooLarge
+        return c.redirect('/', 303)
+      },
+    }),
+    action(async (c) => {
+      const body = await c.req.parseBody()
+      const save = async (value: unknown): Promise<PackageInput | undefined> => {
+        if (!(value instanceof File) || value.size === 0) return undefined
+        const path = await session.uploadPath()
+        await pipeline(
+          Readable.fromWeb(value.stream() as unknown as WebReadableStream),
+          createWriteStream(path, { mode: 0o600 }),
+        )
+        // 名前は画面に出すだけ。保存先には使わない。
+        return { path, fileName: value.name.replace(/^.*[\\/]/, '').slice(0, 200) }
+      }
+      await session.selectPackages({
+        newPackage: await save(body.newPackage),
+        oldPackage: await save(body.oldPackage),
+        staticDir: typeof body.staticDir === 'string' ? body.staticDir : undefined,
+      })
+    }),
+  )
+
+  app.post(
+    '/confirm/start',
+    action(async (c) => {
+      const body = await c.req.parseBody({ all: true })
+      const values = body.acknowledged
+      const acknowledged = (Array.isArray(values) ? values : [values]).filter((value) => typeof value === 'string')
+      await session.startUpdate(new Set(acknowledged))
+    }),
+  )
+  app.post('/confirm/back', action(() => session.backToPackages()))
+
+  app.post('/job/abort', action(() => session.abort()))
+  app.post('/job/retry', action(() => session.retry()))
+  app.post('/job/close', action(() => session.backToPackages()))
+
+  app.post('/restore/request', action(async (c) => session.requestRestore((await fieldsOf(c)).run ?? '')))
+  app.post('/restore/start', action(() => session.startRestore()))
+  app.post('/restore/cancel', action(() => session.backToPackages()))
+
+  // 実行中の処理の進み具合を送り続ける。終わったら知らせて閉じる。
+  app.get('/events', (c) =>
+    streamSSE(c, async (stream) => {
+      let wake: (() => void) | undefined
+      const unsubscribe = session.subscribe(() => wake?.())
+      stream.onAbort(() => wake?.())
+      try {
+        for (;;) {
+          const snapshot = session.snapshot()
+          if (!snapshot || snapshot.status !== 'running') break
+          const html = String(await (<JobProgress snapshot={snapshot} />))
+          await stream.writeSSE({ event: 'progress', data: JSON.stringify({ html }) })
+          if (stream.aborted || stream.closed) return
+          // 知らせが無くても、つながっていることが分かるように、ときどき送る。
+          let timer: NodeJS.Timeout | undefined
+          await new Promise<void>((resolve) => {
+            wake = resolve
+            timer = setTimeout(resolve, 15_000)
+          })
+          clearTimeout(timer)
+          if (stream.aborted || stream.closed) return
+        }
+        await stream.writeSSE({ event: 'finished', data: '{}' })
+      } finally {
+        unsubscribe()
+      }
+    }),
+  )
+
+  app.post('/quit', async (c) => {
+    if (session.job?.status === 'running') {
+      session.error = m.job.alreadyRunning
+      return c.redirect('/', 303)
+    }
+    // 応答を返してから終了する。
+    setTimeout(() => options.onQuit?.(), 200).unref()
+    return render(c, <MessagePage nonce={c.get('nonce')} heading={m.app.quitDone} detail={m.app.quitDoneDetail} />)
+  })
+
+  app.notFound((c) => render(c, <MessagePage nonce={c.get('nonce')} heading={m.app.notFound} />, 404))
+
+  return app
+}
+
+function sameToken(given: string | undefined, expected: string): boolean {
+  if (given === undefined) return false
+  const a = Buffer.from(given)
+  const b = Buffer.from(expected)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+/** 空なら undefined、数でなければ NaN（入力の誤りとして、後で知らせる）。 */
+function numberOf(value: string | undefined): number | undefined {
+  const text = value?.trim()
+  if (!text) return undefined
+  return /^\d+$/.test(text) ? Number(text) : Number.NaN
+}

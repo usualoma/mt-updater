@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "mt-updater",
+      "runtimeExecutable": "env",
+      "runtimeArgs": ["MT_UPDATER_HOME=.dev-home", "node", "dist/cli.js", "--port", "45990", "--no-open"],
+      "port": 45990
+    }
+  ]
+}

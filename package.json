@@ -1,0 +1,65 @@
+{
+  "name": "@usualoma/mt-updater",
+  "version": "0.0.0",
+  "description": "SFTP または FTPS で接続し、設置済みの Movable Type を新しいパッケージの内容に更新するツール",
+  "license": "MIT",
+  "author": "Taku Amano",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/usualoma/mt-updater.git"
+  },
+  "homepage": "https://github.com/usualoma/mt-updater#readme",
+  "bugs": {
+    "url": "https://github.com/usualoma/mt-updater/issues"
+  },
+  "keywords": [
+    "movabletype",
+    "movable-type",
+    "sftp",
+    "ftps",
+    "update"
+  ],
+  "type": "module",
+  "bin": {
+    "mt-updater": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsup && node scripts/third-party-licenses.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "servers:up": "docker compose -f test/docker/compose.yaml up -d --build --wait",
+    "servers:down": "docker compose -f test/docker/compose.yaml down --volumes",
+    "test:servers": "vitest run --config vitest.servers.config.ts",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "test:pack": "npm run build && node scripts/smoke-pack.mjs",
+    "check": "npm run typecheck && npm run test && npm run build",
+    "prepublishOnly": "npm run check && node scripts/smoke-pack.mjs"
+  },
+  "devDependencies": {
+    "@hono/node-server": "^2.1.13",
+    "@types/node": "^22.20.8",
+    "@types/ssh2": "^1.15.6",
+    "@types/yauzl": "^3.4.0",
+    "@types/yazl": "^3.3.1",
+    "basic-ftp": "^6.2.6",
+    "hono": "^5.0.5",
+    "playwright": "^1.66.1",
+    "ssh2": "^2.0.0",
+    "tar": "^8.1.10",
+    "tsup": "^9.0.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "yauzl": "^3.4.0",
+    "yazl": "^3.3.1"
+  }
+}

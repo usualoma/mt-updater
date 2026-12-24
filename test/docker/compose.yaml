@@ -1,0 +1,71 @@
+# テスト用の接続先。`npm run servers:up` で起動し、`npm run test:servers` でテストする。
+# ポート・ユーザー名・パスワードは test/support/servers.ts と合わせる。
+# どれもテスト専用の値で、127.0.0.1 にしか公開しない。
+name: mt-updater-test
+
+x-account: &account
+  MT_TEST_USER: mt
+  MT_TEST_PASSWORD: mt-updater-test-only
+
+# 接続を受け付けるようになるまで、`up --wait` を待たせる。
+x-ready-ssh: &ready-ssh
+  test: ['CMD', 'nc', '-z', '127.0.0.1', '22']
+  interval: 2s
+  timeout: 2s
+  retries: 30
+x-ready-ftp: &ready-ftp
+  test: ['CMD', 'nc', '-z', '127.0.0.1', '21']
+  interval: 2s
+  timeout: 2s
+  retries: 30
+
+services:
+  # OpenSSH の SFTP
+  sftp:
+    build: ./sftp
+    environment: *account
+    healthcheck: *ready-ssh
+    ports:
+      - '127.0.0.1:42022:22'
+
+  # vsftpd：明示的 FTPS。MLSD 非対応で、データ接続に TLS セッションの引き継ぎを求める。
+  vsftpd:
+    build: ./vsftpd
+    # vsftpd は PID 1 で動かすと、接続を閉じたときに異常終了する。
+    init: true
+    healthcheck: *ready-ftp
+    environment:
+      <<: *account
+      PASV_MIN_PORT: 42200
+      PASV_MAX_PORT: 42209
+    ports:
+      - '127.0.0.1:42121:21'
+      - '127.0.0.1:42200-42209:42200-42209'
+
+  # vsftpd：暗黙的 FTPS。同じ接続元からの同時接続を 2 本に制限する。
+  vsftpd-implicit:
+    build: ./vsftpd
+    # vsftpd は PID 1 で動かすと、接続を閉じたときに異常終了する。
+    init: true
+    healthcheck: *ready-ftp
+    environment:
+      <<: *account
+      IMPLICIT_SSL: 'YES'
+      MAX_PER_IP: 2
+      PASV_MIN_PORT: 42210
+      PASV_MAX_PORT: 42219
+    ports:
+      - '127.0.0.1:42990:21'
+      - '127.0.0.1:42210-42219:42210-42219'
+
+  # ProFTPD：明示的 FTPS。MLSD / MLST 対応。
+  proftpd:
+    build: ./proftpd
+    healthcheck: *ready-ftp
+    environment:
+      <<: *account
+      PASV_MIN_PORT: 42220
+      PASV_MAX_PORT: 42229
+    ports:
+      - '127.0.0.1:42021:21'
+      - '127.0.0.1:42220-42229:42220-42229'
