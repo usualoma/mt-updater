@@ -417,6 +417,19 @@ export class Session {
   }
 
   /**
+   * `connection` の接続先に対する操作を進める。操作の側は、待った後で接続が替わっていたら
+   * （`this.connection !== connection`）、結果を状態に反映せずに終える。別の接続先で調べた内容を、
+   * いまの接続のものにしないため。そのときは、失敗しても伝えない（画面に出すのは、いまの接続の状態）。
+   */
+  private async onConnection(connection: Connection, work: () => Promise<void>): Promise<void> {
+    try {
+      await work()
+    } catch (error) {
+      if (this.connection === connection) throw error
+    }
+  }
+
+  /**
    * 保存してある指紋を使って接続する。相手を確かめられなければ、承認待ちにする。
    * `attempt` が最新でなくなっていたら、結果を状態に反映せずに終える。
    */
@@ -531,8 +544,13 @@ export class Session {
   async chooseLocation(path: string): Promise<void> {
     const connection = this.connected()
     this.assertIdle()
+    await this.onConnection(connection, () => this.locate(connection, path))
+  }
+
+  private async locate(connection: Connection, path: string): Promise<void> {
     const mtDir = normalizeRemotePath(path)
     const location = await this.inspect(mtDir)
+    if (this.connection !== connection) return
     if (!location) throw new SessionError(m.location.notMt(mtDir))
 
     if (this.location?.mtDir !== mtDir) {
@@ -546,6 +564,7 @@ export class Session {
     this.staticDirNeeded = undefined
     connection.profile.mtDir = mtDir
     await this.store.saveProfile(connection.profile)
+    if (this.connection !== connection) return
     this.step = 'package'
   }
 
@@ -580,6 +599,17 @@ export class Session {
   }): Promise<void> {
     const connection = this.connected()
     this.assertIdle()
+    await this.onConnection(connection, () => this.prepare(connection, input))
+  }
+
+  private async prepare(
+    connection: Connection,
+    input: {
+      newPackage?: PackageInput | undefined
+      oldPackage?: PackageInput | undefined
+      staticDir?: string | undefined
+    },
+  ): Promise<void> {
     const location = this.location
     if (!location) throw new SessionError(m.app.notFound)
     this.prepared = undefined
@@ -596,12 +626,15 @@ export class Session {
       if (error instanceof PackageError) throw new SessionError(error.message)
       throw error
     }
+    // 読み込んだパッケージは接続先によらないので残す。ここから先は、接続先ごとの内容。
+    if (this.connection !== connection) return
     if (!this.newPackage) throw new SessionError(m.packages.newRequired)
 
     const staticDir = input.staticDir?.trim() || undefined
     this.staticDir = staticDir
+    let prepared: PreparedUpdate
     try {
-      this.prepared = await prepareUpdate({
+      prepared = await prepareUpdate({
         fs: connection.fs,
         mtDir: location.mtDir,
         newPackage: this.newPackage.loaded,
@@ -609,6 +642,7 @@ export class Session {
         ...(staticDir ? { staticDir } : {}),
       })
     } catch (error) {
+      if (this.connection !== connection) return
       if (error instanceof PrepareError) {
         if (error.code === 'STATIC_DIR_NOT_FOUND') {
           this.staticDirNeeded = { staticFilePath: error.details.staticFilePath }
@@ -624,11 +658,17 @@ export class Session {
       throw new SessionError(m.app.unexpected(messageOf(error)))
     }
 
+    // 別の接続先を調べて作った内容を、いまの接続の確認画面に出さない。
+    if (this.connection !== connection) return
+    this.prepared = prepared
     this.staticDirNeeded = undefined
     if (staticDir) connection.profile.staticDir = staticDir
     else delete connection.profile.staticDir
     await this.store.saveProfile(connection.profile)
-    this.resumeRun = await this.findResumableRun(this.prepared, this.newPackage.loaded)
+    if (this.connection !== connection) return
+    const resumeRun = await this.findResumableRun(prepared, this.newPackage.loaded)
+    if (this.connection !== connection) return
+    this.resumeRun = resumeRun
     this.step = 'confirm'
   }
 
@@ -784,6 +824,8 @@ export class Session {
     const connection = this.connected()
     this.assertIdle()
     const run = await this.store.findRun(runId)
+    // 選んだ接続先の実行記録を、替わった後の接続の復元対象にしない。
+    if (this.connection !== connection) return
     if (!run) throw new SessionError(m.restore.notFound)
     if (!sameDestination(run.destination, connection.destination) || run.record.layout.mtDir !== this.location?.mtDir) {
       throw new SessionError(m.restore.otherDestination)
@@ -918,9 +960,11 @@ export class Session {
         this.abortController = undefined
         // 設置済みのバージョンが変わっているので、調べ直す（できなくても続ける）。
         const mtDir = this.location?.mtDir
-        if (mtDir && this.connection) {
+        const connection = this.connection
+        if (mtDir && connection) {
           const location = await this.inspect(mtDir).catch(() => undefined)
-          if (location) this.location = location
+          // 調べているあいだに接続先や場所が替わっていたら、その結果は使わない。
+          if (location && this.connection === connection && this.location?.mtDir === mtDir) this.location = location
         }
         this.notify(true)
       })

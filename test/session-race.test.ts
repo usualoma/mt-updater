@@ -85,6 +85,48 @@ async function trustedFingerprintOf(host: string): Promise<string | undefined> {
   return (await store.loadConfig()).trusted[peerKeyOf({ protocol: 'sftp', host, port: 22 })]?.fingerprint
 }
 
+/** 新しいパッケージを作って、アップロードされたファイルとして渡せる形で返す。 */
+async function newPackageInput(): Promise<{ path: string; fileName: string }> {
+  const fileName = 'MT-9.9.9.zip'
+  const path = join(dir, fileName)
+  const files = newFiles()
+  await makeZip(path, underDirectory('MT-9.9.9', [...files, { path: 'CHECKSUMS', data: checksumsOf(files) }]))
+  return { path, fileName }
+}
+
+/** 接続して、完了するまで待つ。 */
+async function connectTo(host: string, fs: MemoryRemoteFs): Promise<void> {
+  const connecting = session.connect(inputFor(host))
+  ;(await attempt(attempts.length + 1)).resolve(fs)
+  await connecting
+}
+
+/** 確認画面の注意を、すべて確かめたことにする。 */
+const acknowledged = (): Set<string> => new Set((session.prepared?.warnings ?? []).map(warningIdOf))
+
+/**
+ * `target` の `name` の呼び出しを、`release` を呼ぶまで止める（`when` が偽の呼び出しは、止めずに通す）。
+ * 止まっている呼び出しがあるかは、`reached` で分かる。
+ */
+function hold<Name extends string>(
+  target: Record<Name, (...args: never[]) => Promise<unknown>>,
+  name: Name,
+  when: () => boolean = () => true,
+): { reached: boolean; release: () => void } {
+  const original = target[name].bind(target) as (...args: unknown[]) => Promise<unknown>
+  let open: () => void = () => undefined
+  const gate = new Promise<void>((resolve) => (open = resolve))
+  const held = { reached: false, release: () => open() }
+  target[name] = (async (...args: unknown[]) => {
+    if (when()) {
+      held.reached = true
+      await gate
+    }
+    return original(...args)
+  }) as (typeof target)[Name]
+  return held
+}
+
 beforeEach(async () => {
   ;({ dir, cleanup } = await makeTempDir())
   store = new Store(join(dir, 'home'))
@@ -255,14 +297,8 @@ describe('接続の試行が重なったときの、現在の接続', () => {
     const [fsA, fsB] = [server(), server()]
     const { toA, stale } = await connectedToBWhileAIsPending(fsB)
 
-    const archive = join(dir, 'MT-9.9.9.zip')
-    const files = newFiles()
-    await makeZip(archive, underDirectory('MT-9.9.9', [...files, { path: 'CHECKSUMS', data: checksumsOf(files) }]))
     await session.chooseLocation(layout.mtDir)
-    await session.selectPackages({
-      newPackage: { path: archive, fileName: 'MT-9.9.9.zip' },
-      staticDir: layout.staticDir,
-    })
+    await session.selectPackages({ newPackage: await newPackageInput(), staticDir: layout.staticDir })
     expect(session.step).toBe('confirm')
 
     const before = fsA.snapshot()
@@ -272,7 +308,7 @@ describe('接続の試行が重なったときの、現在の接続', () => {
     expect.soft(session.destination?.host).toBe(HOST_B)
     expect.soft(session.step).toBe('confirm')
 
-    await session.startUpdate(new Set((session.prepared?.warnings ?? []).map(warningIdOf)))
+    await session.startUpdate(acknowledged())
     await session.settled()
     expect(session.job?.status).toBe('completed')
     expect(fsA.snapshot()).toEqual(before)
@@ -339,5 +375,107 @@ describe('接続の試行が重なったときの、現在の接続', () => {
     await connecting
     expect(session.destination).toBeUndefined()
     expect(closed(fs)).toBe(true)
+  })
+})
+
+describe('操作の途中で接続先が替わったとき', () => {
+  beforeEach(() => trust(HOST_A, HOST_B))
+
+  it('B で場所を調べている途中に A へつなぎ直したら、B で調べた場所を A のものにしない', async () => {
+    const [fsA, fsB] = [server(), server()]
+    await connectTo(HOST_B, fsB)
+
+    const held = hold(fsB, 'stat')
+    const choosing = session.chooseLocation(layout.mtDir)
+    await vi.waitFor(() => expect(held.reached).toBe(true))
+    await connectTo(HOST_A, fsA)
+    held.release()
+    await expect(choosing).resolves.toBeUndefined()
+    expect(session.destination?.host).toBe(HOST_A)
+    expect(session.step).toBe('location')
+    expect(session.location).toBeUndefined()
+  })
+
+  it('B で更新の内容を調べている途中に A へつなぎ直したら、B 向けの内容を確認画面に出さない', async () => {
+    const [fsA, fsB] = [server(), server()]
+    await connectTo(HOST_B, fsB)
+    await session.chooseLocation(layout.mtDir)
+
+    const held = hold(fsB, 'stat')
+    const selecting = session.selectPackages({ newPackage: await newPackageInput(), staticDir: layout.staticDir })
+    await vi.waitFor(() => expect(held.reached).toBe(true))
+    await connectTo(HOST_A, fsA)
+    await session.chooseLocation(layout.mtDir)
+    held.release()
+    await expect(selecting).resolves.toBeUndefined()
+    expect(session.destination?.host).toBe(HOST_A)
+    expect(session.step).toBe('package')
+    expect(session.prepared).toBeUndefined()
+    expect(session.staticDir).toBeUndefined()
+
+    // 〔開始〕を受け取っても、B 向けの内容は A に実行されない。
+    const before = fsA.snapshot()
+    await expect(session.startUpdate(new Set())).rejects.toThrow()
+    expect(fsA.snapshot()).toEqual(before)
+  })
+
+  it('B で更新の内容を調べている途中に A へつなぎ直したら、B での失敗は伝えない', async () => {
+    const [fsA, fsB] = [server(), server()]
+    await connectTo(HOST_B, fsB)
+    await session.chooseLocation(layout.mtDir)
+
+    const held = hold(fsB, 'stat')
+    const selecting = session.selectPackages({ newPackage: await newPackageInput(), staticDir: layout.staticDir })
+    await vi.waitFor(() => expect(held.reached).toBe(true))
+    await connectTo(HOST_A, fsA)
+    // 切断された接続での操作は、失敗する。
+    fsB.failWith = () => new Error('接続が切れました')
+    held.release()
+    await expect(selecting).resolves.toBeUndefined()
+    expect(session.destination?.host).toBe(HOST_A)
+    expect(session.step).toBe('location')
+    expect(session.staticDirNeeded).toBeUndefined()
+  })
+
+  it('B の復元を選んでいる途中に A へつなぎ直したら、B の実行記録を A の復元対象にしない', async () => {
+    const fsB = server()
+    // A でも同じ場所を選んだことがある（つなぐと、そのままパッケージの画面に進む）。
+    await connectTo(HOST_A, server())
+    await session.chooseLocation(layout.mtDir)
+    await connectTo(HOST_B, fsB)
+    await session.chooseLocation(layout.mtDir)
+    await session.selectPackages({ newPackage: await newPackageInput(), staticDir: layout.staticDir })
+    await session.startUpdate(acknowledged())
+    await session.settled()
+    expect(session.job?.status).toBe('completed')
+    const runId = session.job?.runId as string
+
+    const held = hold(store, 'findRun')
+    const requesting = session.requestRestore(runId)
+    await vi.waitFor(() => expect(held.reached).toBe(true))
+    await connectTo(HOST_A, server())
+    expect(session.step).toBe('package')
+    held.release()
+    await expect(requesting).resolves.toBeUndefined()
+    expect(session.destination?.host).toBe(HOST_A)
+    expect(session.step).toBe('package')
+    expect(session.restoreTarget).toBeUndefined()
+  })
+
+  it('B の更新が終わった直後の調べの途中に A へつなぎ直したら、B のバージョンを A のものにしない', async () => {
+    const [fsA, fsB] = [server(), server()]
+    await connectTo(HOST_B, fsB)
+    await session.chooseLocation(layout.mtDir)
+    await session.selectPackages({ newPackage: await newPackageInput(), staticDir: layout.staticDir })
+
+    const held = hold(fsB, 'stat', () => session.job?.status === 'completed')
+    await session.startUpdate(acknowledged())
+    await vi.waitFor(() => expect(held.reached).toBe(true))
+    await connectTo(HOST_A, fsA)
+    expect(session.location).toBeUndefined()
+    held.release()
+    await session.settled()
+    expect(session.destination?.host).toBe(HOST_A)
+    expect(session.location).toBeUndefined()
   })
 })
