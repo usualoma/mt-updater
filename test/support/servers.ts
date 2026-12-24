@@ -24,7 +24,7 @@ export interface TestServer<Config extends ConnectionConfig = ConnectionConfig> 
   home: string
   /** 既にあるファイルへの改名で、上書きするか */
   renameOverwrites: boolean
-  /** 承認済みの指紋を含まない設定 */
+  /** 承認済みのフィンガープリントを含まない設定 */
   config: Config
 }
 
@@ -74,8 +74,8 @@ export const proftpdServer: TestServer<FtpsConfig> = {
 const approved = new Map<string, string>()
 
 /**
- * 利用者が画面で行うのと同じ手順で、サーバーが示した指紋を承認した設定を作る。
- * 1 回目の接続は「未承認」で断られ、そのエラーが指紋を運んでくる。
+ * 利用者が画面で行うのと同じ手順で、サーバーが示したフィンガープリントを承認した設定を作る。
+ * 1 回目の接続は「未承認」で断られ、そのエラーがフィンガープリントを運んでくる。
  */
 export async function approvedConfigOf<Config extends ConnectionConfig>(server: TestServer<Config>): Promise<Config> {
   const key = `${server.config.protocol}:${server.config.port}`

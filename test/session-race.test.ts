@@ -11,9 +11,9 @@ import { install } from './support/install.js'
 import { MemoryRemoteFs } from './support/memory-remote-fs.js'
 
 const PASSWORD = 'correct horse battery staple'
-/** 利用者に見せて、確かめてもらう指紋 */
+/** 利用者に見せて、確かめてもらうフィンガープリント */
 const REAL = `SHA256:${'r'.repeat(43)}`
-/** 古い試行に、後から示される指紋 */
+/** 古い試行に、後から示されるフィンガープリント */
 const OTHER = `SHA256:${'x'.repeat(43)}`
 const HOST = 'mt.example.com'
 const HOST_A = 'a.example.com'
@@ -141,7 +141,7 @@ afterEach(async () => {
   await cleanup()
 })
 
-describe('接続の試行が重なったときの、承認待ちの指紋', () => {
+describe('接続の試行が重なったときの、承認待ちのフィンガープリント', () => {
   /** 1 回目の試行を止めたまま、2 回目の試行で承認画面まで進める。 */
   async function trustScreenWithStaleAttempt(): Promise<{ first: Promise<void>; stale: HeldAttempt }> {
     const first = session.connect(inputFor(HOST))
@@ -154,7 +154,7 @@ describe('接続の試行が重なったときの、承認待ちの指紋', () =
     return { first, stale }
   }
 
-  it('古い試行に後から示された指紋は、承認待ちの指紋を置き換えず、保存もされない', async () => {
+  it('古い試行に後から示されたフィンガープリントは、承認待ちのフィンガープリントを置き換えず、保存もされない', async () => {
     const { first, stale } = await trustScreenWithStaleAttempt()
 
     stale.reject(unknownKey(OTHER))
@@ -193,7 +193,7 @@ describe('接続の試行が重なったときの、承認待ちの指紋', () =
     expect(closed(fs)).toBe(true)
   })
 
-  it('承認待ちを取り消した後で届いた指紋は、承認画面を出し直さない', async () => {
+  it('承認待ちを取り消した後で届いたフィンガープリントは、承認画面を出し直さない', async () => {
     const connecting = session.connect(inputFor(HOST))
     const held = await attempt(1)
     session.cancelTrust()

@@ -137,7 +137,7 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('RemoteFs の取り決め：実サーバ�
 describe.skipIf(!TEST_SERVERS_ENABLED)('SFTP の接続', () => {
   const { config } = sftpServer
 
-  it('承認していないホスト鍵のサーバーには接続せず、指紋を知らせる', async () => {
+  it('承認していないホスト鍵のサーバーには接続せず、フィンガープリントを知らせる', async () => {
     const error = await expectConnectError(config, 'HOST_KEY_UNKNOWN')
 
     // ssh-keygen -l と同じ形
@@ -235,7 +235,7 @@ function certificateOf(port: number): Promise<string> {
 describe.skipIf(!TEST_SERVERS_ENABLED)('FTPS の接続', () => {
   for (const server of [vsftpdServer, vsftpdImplicitServer, proftpdServer]) {
     describe(server.name, () => {
-      it('検証を通らない証明書のサーバーには接続せず、指紋と理由を知らせる', async () => {
+      it('検証を通らない証明書のサーバーには接続せず、フィンガープリントと理由を知らせる', async () => {
         const error = await expectConnectError(server.config, 'CERTIFICATE_UNTRUSTED')
 
         expect(error.fingerprint).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/)
@@ -252,7 +252,7 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('FTPS の接続', () => {
         expect(error.fingerprint).toBe((await approvedConfigOf(server)).trustedCertificate)
       })
 
-      it('承認した指紋は、表記が違っていても同じものとして扱う', async () => {
+      it('承認したフィンガープリントは、表記が違っていても同じものとして扱う', async () => {
         const approved = await approvedConfigOf(server)
         const loose = (approved.trustedCertificate as string).replaceAll(':', '').toLowerCase()
 

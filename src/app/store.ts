@@ -8,7 +8,7 @@ import type { Protocol } from '../remote/config.js'
 /**
  * 手元に保存するもの（既定では `~/.mt-updater/`）。
  *
- * - `config.json`   接続先の設定と、承認したホスト鍵・証明書の指紋
+ * - `config.json`   接続先の設定と、承認したホスト鍵・証明書のフィンガープリント
  * - `runs/<id>/`    更新 1 回ごとの実行記録とバックアップ
  * - `tmp/<pid>-…/`  選んだパッケージの展開先（終了時に消す）
  *
@@ -51,7 +51,7 @@ export interface TrustedPeer {
 export interface AppConfig {
   formatVersion: 1
   profiles: Profile[]
-  /** `sftp://host:22` のような鍵 → 承認した指紋 */
+  /** `sftp://host:22` のような鍵 → 承認したフィンガープリント */
   trusted: Record<string, TrustedPeer>
 }
 
@@ -81,7 +81,7 @@ export function profileIdOf(destination: Destination): string {
   return `${destination.protocol}://${destination.username}@${destination.host}:${destination.port}`
 }
 
-/** サーバーを見分ける鍵。指紋はサーバーのものなので、ユーザー名を含めない。 */
+/** サーバーを見分ける鍵。フィンガープリントはサーバーのものなので、ユーザー名を含めない。 */
 export function peerKeyOf(destination: Pick<Destination, 'protocol' | 'host' | 'port'>): string {
   return `${destination.protocol}://${destination.host.toLowerCase()}:${destination.port}`
 }

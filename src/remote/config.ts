@@ -14,7 +14,7 @@ export interface SftpConfig {
   username: string
   auth: SftpAuth
   /**
-   * 利用者が承認したホスト鍵の指紋（`SHA256:...`。`ssh-keygen -l` と同じ形）。
+   * 利用者が承認したホスト鍵のフィンガープリント（`SHA256:...`。`ssh-keygen -l` と同じ形）。
    * 未指定、またはサーバーの鍵と違うときは接続しない。
    */
   trustedHostKey?: string
@@ -43,7 +43,7 @@ export interface FtpsConfig {
   /** true なら暗黙的 FTPS（接続した時点で TLS を始める）。既定は明示的 FTPS（AUTH TLS）。 */
   implicit?: boolean
   /**
-   * 利用者が承認した証明書の指紋（SHA-256。`AA:BB:...` の形）。
+   * 利用者が承認した証明書のフィンガープリント（SHA-256。`AA:BB:...` の形）。
    * 証明書が通常の検証を通るときは使わない。通らないときは、これと一致する場合だけ接続する。
    */
   trustedCertificate?: string
