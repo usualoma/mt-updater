@@ -9,7 +9,7 @@ import { RemoteFsError } from '../src/core/remote-fs.js'
 import type { RemoteLayout } from '../src/core/remote-path.js'
 import { ConnectError } from '../src/remote/errors.js'
 import type { ConnectionConfig, SftpConfig } from '../src/remote/index.js'
-import { appClient, fileOf, TEST_HOST, textOf, type AppClient } from './support/app-client.js'
+import { appClient, fileOf, TEST_HOST, textOf, trustFieldsOf, type AppClient } from './support/app-client.js'
 import { checksumsOf, makeTempDir, makeZip, mtFiles, underDirectory, type FixtureFile } from './support/fixtures.js'
 import { install } from './support/install.js'
 import { MemoryRemoteFs } from './support/memory-remote-fs.js'
@@ -101,14 +101,6 @@ afterEach(async () => {
   await session.dispose()
   await cleanup()
 })
-
-/** 承認画面のフォームが一緒に送る項目。ブラウザーと同じように、画面に出ている内容をそのまま送り返す。 */
-function trustFieldsOf(html: string): Record<string, string> {
-  const hidden = /<input type="hidden" name="(destination|fingerprint)" value="([^"]*)"\/?>/g
-  const fields: Record<string, string> = {}
-  for (const [, name, value] of html.matchAll(hidden)) fields[name as string] = value as string
-  return fields
-}
 
 /** 接続して、出てきた承認画面から指紋を承認する。 */
 async function connectAndApprove(): Promise<string> {

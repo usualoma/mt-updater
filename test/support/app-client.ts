@@ -98,6 +98,14 @@ export async function fileOf(path: string): Promise<File> {
   return new File([await readFile(path)], basename(path))
 }
 
+/** 承認画面のフォームが一緒に送る項目。ブラウザーと同じように、画面に出ている内容をそのまま送り返す。 */
+export function trustFieldsOf(html: string): Record<string, string> {
+  const hidden = /<input type="hidden" name="(destination|fingerprint)" value="([^"]*)"\/?>/g
+  const fields: Record<string, string> = {}
+  for (const [, name, value] of html.matchAll(hidden)) fields[name as string] = value as string
+  return fields
+}
+
 /** HTML から、タグを除いた文字だけを取り出す（文言の確認用）。 */
 export function textOf(html: string): string {
   return html

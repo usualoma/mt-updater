@@ -7,7 +7,7 @@ import { Session } from '../src/app/session.js'
 import { Store } from '../src/app/store.js'
 import type { RemoteFs } from '../src/core/remote-fs.js'
 import { joinRemotePath } from '../src/core/remote-path.js'
-import { appClient, fileOf, TEST_HOST, textOf, type AppClient } from './support/app-client.js'
+import { appClient, fileOf, TEST_HOST, textOf, trustFieldsOf, type AppClient } from './support/app-client.js'
 import { checksumsOf, makeTempDir, makeZip, mtFiles, underDirectory, type FixtureFile } from './support/fixtures.js'
 import { clearTree, installOn, putOn, snapshotOf } from './support/remote-tree.js'
 import {
@@ -110,7 +110,7 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('画面からの操作：実サーバー'
       if (!isSftp) expect(textOf(trust)).toContain(m.trust.reasons.DEPTH_ZERO_SELF_SIGNED_CERT as string)
 
       // 承認すると、接続した直後のディレクトリから場所を選べる。
-      const location = await client.post('/trust/approve')
+      const location = await client.post('/trust/approve', trustFieldsOf(trust))
       expect(location).toContain(`<code id="current-path">${server.home}</code>`)
       const found = await client.post('/location/browse', { path: layout.mtDir })
       expect(found).toContain(m.location.looksLikeMt)
@@ -167,7 +167,7 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('画面からの操作：実サーバー'
     const trust = await client.post('/connect', fieldsOf(vsftpdImplicitServer))
     expect(trust).toContain(m.trust.certificateHeading)
 
-    const location = await client.post('/trust/approve')
+    const location = await client.post('/trust/approve', trustFieldsOf(trust))
     expect(location).toContain(m.location.heading)
     expect((await store.loadConfig()).profiles[0]).toMatchObject({ protocol: 'ftps', port: 42990, implicit: true })
   })
@@ -175,9 +175,9 @@ describe.skipIf(!TEST_SERVERS_ENABLED)('画面からの操作：実サーバー'
   it('パスワードが違えば、接続の画面に戻って知らせる', async () => {
     const { client } = open()
     await client.open(TOKEN)
-    await client.post('/connect', fieldsOf(sftpServer))
+    const trust = await client.post('/connect', fieldsOf(sftpServer))
 
-    await client.post('/trust/approve')
+    await client.post('/trust/approve', trustFieldsOf(trust))
     await client.post('/disconnect')
     const html = await client.post('/connect', { ...fieldsOf(sftpServer), password: 'wrong' })
 
