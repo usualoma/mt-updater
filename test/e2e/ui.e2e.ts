@@ -1,10 +1,13 @@
 import { existsSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { chromium, type Browser, type Page } from 'playwright'
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright'
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import { m } from '../../src/app/messages.js'
-import { startApp, type RunningApp } from '../../src/app/start.js'
+import { launchPageOf, startApp, type RunningApp } from '../../src/app/start.js'
 import type { RemoteLayout } from '../../src/core/remote-path.js'
 import { ConnectError } from '../../src/remote/errors.js'
 import type { ConnectionConfig, SftpConfig } from '../../src/remote/index.js'
@@ -70,7 +73,8 @@ beforeAll(async () => {
 
   const channel = process.env.MT_UPDATER_E2E_CHANNEL
   browser = await chromium.launch(channel ? { channel } : {})
-  page = await browser.newPage()
+  // 別のタブも開けるように、コンテキストを明示して作る。
+  page = await (await browser.newContext()).newPage()
   // スクリプトのエラーや、コンテンツセキュリティポリシーに止められた読み込みを拾う。
   page.on('pageerror', (error) => problems.push(error.message))
   page.on('console', (message) => {
@@ -100,6 +104,129 @@ afterAll(async () => {
   await temp?.cleanup()
 })
 
+/**
+ * 同じブラウザーで、このコンピューターのほかのポートのサーバーを開き、そこに届いた Cookie を返す。
+ * 1 つも届かなければ、空の配列。
+ */
+async function cookiesSentToAnotherPort(context: BrowserContext): Promise<string[]> {
+  const requests: (string | undefined)[] = []
+  const server = createServer((request, response) => {
+    requests.push(request.headers.cookie)
+    response.end('<!DOCTYPE html><title>other</title>')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const tab = await context.newPage()
+    await tab.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`)
+    await tab.close()
+  } finally {
+    server.close()
+  }
+  expect(requests.length).toBeGreaterThan(0)
+  return requests.filter((cookie) => cookie !== undefined)
+}
+
+it('この起動だけの名前で届かなかったときは、勝手に 127.0.0.1 では開かず、知らせて選んでもらう', async () => {
+  // 確かめを遅らせたり失敗させたりするだけで、Cookie がポートを区別しない開き方に落とせないように。
+  const launchPage = join(temp.dir, 'unreachable.html')
+  await writeFile(
+    launchPage,
+    launchPageOf({
+      preferred: 'http://unreachable.invalid:1/',
+      fallback: app.url,
+      probe: 'http://unreachable.invalid:1/reachable.gif',
+    }),
+  )
+  const context = await browser.newContext()
+  try {
+    const other = await context.newPage()
+    await other.goto(pathToFileURL(launchPage).href)
+    await other.getByText(m.app.launchFailed).waitFor()
+    expect(other.url()).toBe(pathToFileURL(launchPage).href)
+
+    // 自分で選べば、127.0.0.1 で開ける。開いた画面には、注意が出る。
+    await other.getByRole('link', { name: m.app.launchFallback }).click()
+    await other.waitForURL(`http://127.0.0.1:${app.port}/`)
+    await other.getByText(m.app.sharedAddress('127.0.0.1')).waitFor()
+    await expect.poll(() => other.getByLabel(m.connect.host).isVisible()).toBe(true)
+  } finally {
+    await context.close()
+  }
+})
+
+it('名前がどこに届くかを確かめられないブラウザーでは、127.0.0.1 で開いて、注意を出す', async () => {
+  // `*.localhost` を OS に問い合わせるブラウザーでは、その名前がこのコンピューターに届くとは限らない。
+  const launchPage = join(temp.dir, 'other-browser.html')
+  await writeFile(
+    launchPage,
+    launchPageOf({
+      preferred: app.privateUrl,
+      fallback: app.url,
+      probe: `${new URL(app.privateUrl).origin}/reachable.gif`,
+    }),
+  )
+  const context = await browser.newContext({
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+  })
+  try {
+    const other = await context.newPage()
+    await other.goto(pathToFileURL(launchPage).href)
+    await other.waitForURL(`http://127.0.0.1:${app.port}/`)
+    await other.getByText(m.app.sharedAddress('127.0.0.1')).waitFor()
+  } finally {
+    await context.close()
+  }
+})
+
+for (const worker of [false, true]) {
+  const left = worker ? 'Service Worker とキャッシュ' : 'キャッシュ'
+  it(`同じポートで以前に動いていたサーバーが残した${left}を、引き継がない`, async () => {
+    // 以前のサーバー。長く使えるキャッシュとして `/` を返す。
+    const previous = createServer((request, response) => {
+      if (request.url === '/sw.js') {
+        response.writeHead(200, { 'Content-Type': 'text/javascript' })
+        response.end("self.addEventListener('fetch', function (event) { event.respondWith(fetch(event.request)); });")
+        return
+      }
+      response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'max-age=31536000' })
+      response.end(
+        `<!DOCTYPE html><title>previous</title>${worker ? '<script>navigator.serviceWorker.register("/sw.js")</script>' : ''}`,
+      )
+    })
+    await new Promise<void>((resolve) => previous.listen(0, '127.0.0.1', resolve))
+    const { port } = previous.address() as AddressInfo
+    const context = await browser.newContext()
+    let later: RunningApp | undefined
+    try {
+      const tab = await context.newPage()
+      await tab.goto(`http://127.0.0.1:${port}/`)
+      expect(await tab.title()).toBe('previous')
+      if (worker) await tab.evaluate('navigator.serviceWorker.ready.then(function () { return true; })')
+      await new Promise<void>((resolve) => {
+        previous.close(() => resolve())
+        previous.closeAllConnections()
+      })
+
+      // 同じポートで、このツールを起動する（ターミナルの URL から開いたとき）。
+      later = await startApp({ port, storeDir: join(temp.dir, `home-${port}`) })
+      await tab.goto(later.url)
+      await tab.waitForURL(`http://127.0.0.1:${port}/`)
+      expect(await tab.title()).toBe(m.app.title)
+      await expect.poll(() => tab.getByLabel(m.connect.host).isVisible()).toBe(true)
+      expect(await tab.evaluate('navigator.serviceWorker.getRegistrations().then(function (all) { return all.length; })')).toBe(0)
+
+      // 操作の後に戻る `/` でも、以前のページは出ない。
+      await tab.goto(`http://127.0.0.1:${port}/`)
+      expect(await tab.title()).toBe(m.app.title)
+    } finally {
+      await context.close()
+      await later?.close()
+      if (previous.listening) await new Promise((resolve) => previous.close(resolve))
+    }
+  })
+}
+
 it('接続から、更新、復元、終了までを画面で操作できる', async () => {
   const before = fs.snapshot()
 
@@ -114,9 +241,15 @@ it('接続から、更新、復元、終了までを画面で操作できる', a
   // 起動したときと同じように、転送用のファイルから開く（合い言葉をコマンドの引数に載せないため）。
   const launchPage = await app.createLaunchPage()
   await page.goto(pathToFileURL(launchPage).href)
-  await page.waitForURL(`http://127.0.0.1:${app.port}/`)
+  // この起動だけの名前で開く（Cookie が、ほかのポートのサーバーに送られないように）。
+  expect(new URL(app.privateUrl).hostname).toMatch(/^[0-9a-f]{32}\.localhost$/)
+  await page.waitForURL(`${new URL(app.privateUrl).origin}/`)
   // 開いたら、合い言葉の入ったファイルは残さない。
   await expect.poll(() => existsSync(launchPage)).toBe(false)
+  // 合い言葉の入った Cookie は、同じブラウザーで開いた、ほかのポートのサーバーには送られない。
+  expect(await cookiesSentToAnotherPort(page.context())).toEqual([])
+  // そのことの注意は、出さない。
+  expect(await page.locator('.alert.warn').count()).toBe(0)
   await page.getByLabel(m.connect.host).fill('mt.example.com')
   await page.getByLabel(m.connect.username).fill('mt')
 

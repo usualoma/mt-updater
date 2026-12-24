@@ -143,6 +143,32 @@ form:not(:has(#auth-key:checked)) .needs-key,
 form:has(#protocol-ftps:checked) .needs-key { display: none; }
 `
 
+/** 画面を作らずに、`/` のキャッシュだけを捨てさせる要求に付けるヘッダー */
+export const REFRESH_HEADER = 'x-mt-updater-refresh'
+
+/** 片付けが終わらなくても、この時間で先へ進む */
+const ENTER_TIMEOUT_MS = 3000
+
+/**
+ * 合い言葉を受け取った直後の画面で動かすスクリプト。片付けてから `/` に移る。
+ * - 登録されている Service Worker を外す（このツールは登録しない。あれば、以前のサーバーのもの）。
+ * - `/` をキャッシュを使わずに読み直させて、残っている以前の応答を捨てさせる。
+ */
+export const enterScript = `
+(function () {
+  var moved = false;
+  function go() { if (!moved) { moved = true; location.replace('/'); } }
+  setTimeout(go, ${ENTER_TIMEOUT_MS});
+  var workers = navigator.serviceWorker;
+  var unregistered = !workers ? Promise.resolve() : workers.getRegistrations().then(function (registrations) {
+    return Promise.all(registrations.map(function (registration) { return registration.unregister(); }));
+  });
+  unregistered.catch(function () {}).then(function () {
+    return fetch('/', { cache: 'reload', headers: { '${REFRESH_HEADER}': '1' } });
+  }).catch(function () {}).then(go);
+})();
+`
+
 /**
  * ブラウザーで動かすスクリプト。
  * - フォームを送ったら、ボタンを押せなくして「処理中」を出す。
