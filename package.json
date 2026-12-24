@@ -33,7 +33,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsup && node scripts/third-party-licenses.mjs",
+    "build": "tsup && node scripts/check-bundle.mjs && node scripts/third-party-licenses.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
